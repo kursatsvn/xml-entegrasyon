@@ -135,7 +135,14 @@ export async function syncHepsiburadaInventoryAndPrice(params: {
         continue;
       }
 
-      if (!v.salePrice || v.salePrice <= 0) {
+      const targetStock =
+        prod.status === 'active' && v.salePrice > 0
+          ? Math.max(0, Math.floor(Number(v.netStock ?? 0)))
+          : 0;
+      const wasSyncedOrDeleted =
+        prod.hepsiburadaSyncStatus === 'synced' || (prod.status as string) === 'deleted';
+
+      if ((!v.salePrice || v.salePrice <= 0) && !wasSyncedOrDeleted) {
         errors.push({
           stockCode: prod.stockCode,
           title: `${prod.title}${v.size ? ` (${v.size})` : ''}`,
@@ -146,15 +153,17 @@ export async function syncHepsiburadaInventoryAndPrice(params: {
         continue;
       }
 
-      const rawPrice = Number(v.hepsiburadaSalePrice || prod.hepsiburadaSalePrice || v.salePrice);
+      const rawPrice = Number(
+        v.hepsiburadaSalePrice || prod.hepsiburadaSalePrice || v.salePrice || 999.9
+      );
       const minFloor = useMinPrice && prod.minPrice && prod.minPrice > 0 ? prod.minPrice : 0;
-      const finalPrice = Number(Math.max(minFloor, rawPrice).toFixed(2));
+      const finalPrice = Number(Math.max(10, minFloor, rawPrice).toFixed(2));
       if (!Number.isFinite(finalPrice) || finalPrice <= 0) continue;
 
       const merchantSku = resolveMerchantSku(account, prod, v.sku, v.barcode, vIdx);
       const item: Record<string, unknown> = {
         MerchantSku: merchantSku,
-        AvailableStock: prod.status === 'active' ? Math.max(0, Math.floor(Number(v.netStock ?? 0))) : 0,
+        AvailableStock: targetStock,
         Price: finalPrice,
         DispatchTime: dispatchDays
       };
@@ -246,6 +255,139 @@ export async function syncHepsiburadaInventoryAndPrice(params: {
     successCount,
     errorCount: errors.length,
     errors
+  };
+}
+
+/**
+ * 2B. Canlı Hepsiburada Satıştaki Ürün mutabakatı (Stale / Silinmiş / Kritik Stok Koruma Kalkanı)
+ * Hepsiburada'da isSalable=true (stok > 0) görünen fakat güncel XML kataloğunda stoğu 0 olan veya
+ * XML'den kaldırılmış tüm varyantların AvailableStock değerini anında 0'a çeker.
+ */
+export async function reconcileHepsiburadaStaleOnSaleInventory(params: {
+  account: MarketplaceAccount;
+  activeProducts: Product[];
+  managedPrefixes?: string[];
+}): Promise<{
+  zeroedCount: number;
+  batchIds: string[];
+}> {
+  const { account, activeProducts, managedPrefixes = [] } = params;
+  const merchantId = (account.supplierOrMerchantId || '').trim();
+  if (!merchantId || !account.apiSecret) {
+    return { zeroedCount: 0, batchIds: [] };
+  }
+
+  const dispatchDays = toDispatchDays(account.dispatchTimeHours);
+  const inStockSkus = new Set<string>();
+  const knownCatalogSkus = new Set<string>();
+
+  for (const prod of activeProducts) {
+    if ((prod.status as string) === 'deleted') continue;
+    for (let vIdx = 0; vIdx < prod.variants.length; vIdx++) {
+      const v = prod.variants[vIdx];
+      const mSku = resolveMerchantSku(account, prod, v.sku, v.barcode, vIdx).toUpperCase();
+      if (!mSku) continue;
+      knownCatalogSkus.add(mSku);
+      if (prod.status === 'active' && v.salePrice > 0 && Number(v.netStock ?? 0) > 0) {
+        inStockSkus.add(mSku);
+      }
+    }
+  }
+
+  const prefixes = managedPrefixes.map((p) => p.trim().toUpperCase()).filter(Boolean);
+  const PAGE_LIMIT = 100;
+
+  const firstRes = await hepsiburadaFetch<any>(
+    account,
+    'listing',
+    `/listings/merchantid/${encodeURIComponent(merchantId)}?offset=0&limit=${PAGE_LIMIT}&salable-listings=true`,
+    { timeoutMs: 12000 }
+  );
+  if (!firstRes.ok) {
+    return { zeroedCount: 0, batchIds: [] };
+  }
+
+  const totalCount = Math.min(20000, Number(firstRes.data?.totalCount ?? 0));
+  const allSalable: any[] = Array.isArray(firstRes.data?.listings)
+    ? [...firstRes.data.listings]
+    : [];
+
+  const offsets: number[] = [];
+  for (let off = PAGE_LIMIT; off < totalCount; off += PAGE_LIMIT) {
+    offsets.push(off);
+  }
+
+  const CONCURRENCY = 6;
+  for (let i = 0; i < offsets.length; i += CONCURRENCY) {
+    const slice = offsets.slice(i, i + CONCURRENCY);
+    const pageResults = await Promise.all(
+      slice.map((off) =>
+        hepsiburadaFetch<any>(
+          account,
+          'listing',
+          `/listings/merchantid/${encodeURIComponent(merchantId)}?offset=${off}&limit=${PAGE_LIMIT}&salable-listings=true`,
+          { timeoutMs: 12000 }
+        )
+      )
+    );
+    for (const pr of pageResults) {
+      if (pr.ok && Array.isArray(pr.data?.listings)) {
+        allSalable.push(...pr.data.listings);
+      }
+    }
+  }
+
+  const seenToZero = new Set<string>();
+  const zeroPayload: Record<string, unknown>[] = [];
+
+  for (const l of allSalable) {
+    const stock = Number(l.availableStock ?? 0);
+    if (stock <= 0) continue;
+    const mSkuRaw = String(l.merchantSku || '').trim();
+    const mSkuUpper = mSkuRaw.toUpperCase();
+    if (!mSkuUpper || inStockSkus.has(mSkuUpper) || seenToZero.has(mSkuUpper)) continue;
+
+    const isManaged =
+      knownCatalogSkus.has(mSkuUpper) ||
+      prefixes.length === 0 ||
+      prefixes.some((pref) => mSkuUpper.startsWith(pref));
+    if (!isManaged) continue;
+
+    seenToZero.add(mSkuUpper);
+    const item: Record<string, unknown> = {
+      MerchantSku: mSkuRaw,
+      AvailableStock: 0,
+      Price: Number(Math.max(10, Number(l.price || 999.9)).toFixed(2)),
+      DispatchTime: Math.max(1, Number(l.dispatchTime || dispatchDays))
+    };
+    if (l.hepsiburadaSku) {
+      item.HepsiburadaSku = String(l.hepsiburadaSku);
+    }
+    zeroPayload.push(item);
+  }
+
+  const batchIds: string[] = [];
+  for (let i = 0; i < zeroPayload.length; i += 4000) {
+    const chunk = zeroPayload.slice(i, i + 4000);
+    const upRes = await hepsiburadaFetch<any>(
+      account,
+      'listing',
+      `/listings/merchantid/${encodeURIComponent(merchantId)}/inventory-uploads`,
+      {
+        method: 'POST',
+        body: JSON.stringify(chunk),
+        timeoutMs: 15000
+      }
+    );
+    if (upRes.ok) {
+      const uid = String(upRes.data?.id || upRes.data?.ticketId || '');
+      if (uid) batchIds.push(uid);
+    }
+  }
+
+  return {
+    zeroedCount: zeroPayload.length,
+    batchIds
   };
 }
 

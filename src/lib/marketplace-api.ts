@@ -17,6 +17,7 @@ import { sanitizeRichHtml } from '@/lib/html-sanitizer';
 import {
   publishProductsToHepsiburada,
   pullHepsiburadaOrders,
+  reconcileHepsiburadaStaleOnSaleInventory,
   syncHepsiburadaInventoryAndPrice,
   testHepsiburadaConnection
 } from '@/lib/hepsiburada-api';
@@ -99,7 +100,14 @@ export async function syncPriceAndInventoryToMarketplace(params: {
         continue;
       }
 
-      if (!v.salePrice || v.salePrice <= 0) {
+      const targetQty =
+        prod.status === 'active' && v.salePrice > 0
+          ? Math.min(19999, Math.max(0, Math.floor(Number(v.netStock ?? 0))))
+          : 0;
+      const wasSyncedOrDeleted =
+        prod.trendyolSyncStatus === 'synced' || (prod.status as string) === 'deleted';
+
+      if ((!v.salePrice || v.salePrice <= 0) && !wasSyncedOrDeleted) {
         errors.push({
           stockCode: prod.stockCode,
           title: `${prod.title}${v.size ? ` (${v.size})` : ''}`,
@@ -109,11 +117,19 @@ export async function syncPriceAndInventoryToMarketplace(params: {
         continue;
       }
 
+      const rawSalePrice = Number(
+        v.trendyolSalePrice || prod.trendyolSalePrice || v.salePrice || 999.9
+      );
+      const safeSalePrice = Number(Math.max(10, rawSalePrice).toFixed(2));
+      const safeListPrice = Number(
+        Math.max(Number(prod.trendyolListPrice || 0), safeSalePrice * 1.15).toFixed(2)
+      );
+
       itemsPayload.push({
         barcode: v.barcode,
-        quantity: prod.status === 'active' ? Math.min(19999, Math.max(0, Number(v.netStock ?? 0))) : 0,
-        salePrice: v.trendyolSalePrice || prod.trendyolSalePrice,
-        listPrice: prod.trendyolListPrice || Number(((v.trendyolSalePrice || prod.trendyolSalePrice) * 1.15).toFixed(2))
+        quantity: targetQty,
+        salePrice: safeSalePrice,
+        listPrice: safeListPrice
       });
     }
   }
@@ -133,22 +149,39 @@ export async function syncPriceAndInventoryToMarketplace(params: {
         const sliceChunks = chunks.slice(c, c + CONCURRENCY);
         await Promise.all(
           sliceChunks.map(async (chunk) => {
-            const res = await fetch(url, {
-              method: 'POST',
-              headers: getTrendyolAuthHeaders(account),
-              body: JSON.stringify({ items: chunk }),
-              signal: AbortSignal.timeout(15000)
-            });
-            if (res.ok) {
-              const data = await res.json().catch(() => null);
-              if (data?.batchRequestId) batchIds.push(String(data.batchRequestId));
-            } else {
-              const errBody = await res.text().catch(() => '');
+            let lastStatus = 0;
+            let lastBody = '';
+            for (let attempt = 1; attempt <= 2; attempt++) {
+              try {
+                const res = await fetch(url, {
+                  method: 'POST',
+                  headers: getTrendyolAuthHeaders(account),
+                  body: JSON.stringify({ items: chunk }),
+                  signal: AbortSignal.timeout(20000)
+                });
+                if (res.ok) {
+                  const data = await res.json().catch(() => null);
+                  if (data?.batchRequestId) batchIds.push(String(data.batchRequestId));
+                  lastStatus = 200;
+                  break;
+                }
+                lastStatus = res.status;
+                lastBody = await res.text().catch(() => '');
+                if (res.status < 500 && res.status !== 429) break;
+              } catch (e: any) {
+                lastStatus = 0;
+                lastBody = e?.message || 'Ağ hatası';
+              }
+              if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, 800));
+              }
+            }
+            if (lastStatus !== 200) {
               errors.push({
                 stockCode: 'SYNC-HTTP',
-                title: `Trendyol Stok/Fiyat API Hatası (HTTP ${res.status})`,
+                title: `Trendyol Stok/Fiyat API Hatası (HTTP ${lastStatus})`,
                 marketplace: 'Trendyol',
-                message: errBody.slice(0, 200) || `HTTP ${res.status}`
+                message: lastBody.slice(0, 200) || `HTTP ${lastStatus}`
               });
             }
           })
@@ -176,6 +209,198 @@ export async function syncPriceAndInventoryToMarketplace(params: {
     errorCount: errors.length,
     errors
   };
+}
+
+/**
+ * Canlı Pazaryeri Satıştaki Ürün Mutabakatı (Trendyol & Hepsiburada Stale / Silinmiş Stok Kalkanı)
+ * XML'den kaldırılmış (Ticimax stok=0 olduğunda XML'den düşen AXACRP-N9 vb.), kritik stok altında kalan
+ * veya eski mükerrer barkodlu olup pazaryerinde hala onSale=true (stok > 0) görünen tüm varyantları
+ * tespit edip stoklarını anında 0'a çeker; katalogda artık bulunmayan yetim barkodları Trendyol'da arşivler.
+ */
+export async function reconcileMarketplaceStaleOnSaleInventory(params: {
+  account: MarketplaceAccount;
+  activeProducts: Product[];
+  managedPrefixes?: string[];
+}): Promise<{
+  zeroedCount: number;
+  archivedCount: number;
+  batchIds: string[];
+}> {
+  const { account, activeProducts, managedPrefixes = [] } = params;
+
+  if (account.marketplace === 'hepsiburada') {
+    const hbRes = await reconcileHepsiburadaStaleOnSaleInventory({
+      account,
+      activeProducts,
+      managedPrefixes
+    });
+    return {
+      zeroedCount: hbRes.zeroedCount,
+      archivedCount: 0,
+      batchIds: hbRes.batchIds
+    };
+  }
+
+  if (!account.supplierOrMerchantId || !account.apiKey || !account.apiSecret) {
+    return { zeroedCount: 0, archivedCount: 0, batchIds: [] };
+  }
+
+  const inStockBarcodes = new Set<string>();
+  const knownCatalogBarcodes = new Set<string>();
+
+  for (const prod of activeProducts) {
+    if ((prod.status as string) === 'deleted') continue;
+    for (const v of prod.variants) {
+      const bc = String(v.barcode || '').trim();
+      if (!bc) continue;
+      knownCatalogBarcodes.add(bc);
+      if (prod.status === 'active' && v.salePrice > 0 && Number(v.netStock ?? 0) > 0) {
+        inStockBarcodes.add(bc);
+      }
+    }
+  }
+
+  const prefixes = managedPrefixes.map((p) => p.trim().toUpperCase()).filter(Boolean);
+  const headers = getTrendyolAuthHeaders(account);
+  const productBaseUrl = `https://apigw.trendyol.com/integration/product/sellers/${account.supplierOrMerchantId}/products`;
+  const inventoryUrl = `https://apigw.trendyol.com/integration/inventory/sellers/${account.supplierOrMerchantId}/products/price-and-inventory`;
+
+  try {
+    const firstRes = await fetch(
+      `${productBaseUrl}?page=0&size=200&approved=true&onSale=true&archived=false`,
+      { headers, cache: 'no-store', signal: AbortSignal.timeout(15000) }
+    );
+    if (!firstRes.ok) {
+      return { zeroedCount: 0, archivedCount: 0, batchIds: [] };
+    }
+    const firstJson = await firstRes.json();
+    const totalPages = Math.min(120, Number(firstJson?.totalPages || 1));
+    const allOnSale: any[] = Array.isArray(firstJson?.content) ? [...firstJson.content] : [];
+
+    const pages: number[] = [];
+    for (let p = 1; p < totalPages; p++) {
+      pages.push(p);
+    }
+
+    const PAGE_CONCURRENCY = 8;
+    for (let i = 0; i < pages.length; i += PAGE_CONCURRENCY) {
+      const slice = pages.slice(i, i + PAGE_CONCURRENCY);
+      const pageResults = await Promise.all(
+        slice.map(async (p) => {
+          try {
+            const r = await fetch(
+              `${productBaseUrl}?page=${p}&size=200&approved=true&onSale=true&archived=false`,
+              { headers, cache: 'no-store', signal: AbortSignal.timeout(15000) }
+            );
+            return r.ok ? await r.json() : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+      for (const pj of pageResults) {
+        if (pj && Array.isArray(pj.content)) {
+          allOnSale.push(...pj.content);
+        }
+      }
+    }
+
+    const seenBarcodes = new Set<string>();
+    const zeroPayload: { barcode: string; quantity: number; salePrice: number; listPrice: number }[] = [];
+    const orphanBarcodesToArchive: string[] = [];
+
+    for (const it of allOnSale) {
+      const bc = String(it.barcode || '').trim();
+      const qty = Number(it.quantity ?? 0);
+      if (!bc || qty <= 0 || inStockBarcodes.has(bc) || seenBarcodes.has(bc)) continue;
+
+      const mainUpper = String(it.productMainId || '').toUpperCase();
+      const skuUpper = String(it.stockCode || '').toUpperCase();
+      const isManaged =
+        knownCatalogBarcodes.has(bc) ||
+        prefixes.length === 0 ||
+        prefixes.some((pref) => mainUpper.startsWith(pref) || skuUpper.startsWith(pref));
+      if (!isManaged) continue;
+
+      seenBarcodes.add(bc);
+      const curSale = Number(Math.max(10, Number(it.salePrice || 999.9)).toFixed(2));
+      const curList = Number(
+        Math.max(curSale, Number(it.listPrice || curSale * 1.15)).toFixed(2)
+      );
+      zeroPayload.push({
+        barcode: bc,
+        quantity: 0,
+        salePrice: curSale,
+        listPrice: curList
+      });
+
+      if (!knownCatalogBarcodes.has(bc)) {
+        orphanBarcodesToArchive.push(bc);
+      }
+    }
+
+    const batchIds: string[] = [];
+    const CHUNK_CONCURRENCY = 3;
+
+    if (zeroPayload.length > 0) {
+      const zeroChunks: typeof zeroPayload[] = [];
+      for (let i = 0; i < zeroPayload.length; i += 1000) {
+        zeroChunks.push(zeroPayload.slice(i, i + 1000));
+      }
+      for (let c = 0; c < zeroChunks.length; c += CHUNK_CONCURRENCY) {
+        const sliceChunks = zeroChunks.slice(c, c + CHUNK_CONCURRENCY);
+        await Promise.all(
+          sliceChunks.map(async (chunk) => {
+            const r = await fetch(inventoryUrl, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ items: chunk }),
+              signal: AbortSignal.timeout(20000)
+            });
+            if (r.ok) {
+              const d = await r.json().catch(() => null);
+              if (d?.batchRequestId) batchIds.push(String(d.batchRequestId));
+            }
+          })
+        );
+      }
+    }
+
+    let archivedCount = 0;
+    if (orphanBarcodesToArchive.length > 0) {
+      const archChunks: string[][] = [];
+      for (let i = 0; i < orphanBarcodesToArchive.length; i += 1000) {
+        archChunks.push(orphanBarcodesToArchive.slice(i, i + 1000));
+      }
+      for (let c = 0; c < archChunks.length; c += CHUNK_CONCURRENCY) {
+        const sliceChunks = archChunks.slice(c, c + CHUNK_CONCURRENCY);
+        await Promise.all(
+          sliceChunks.map(async (chunk) => {
+            const r = await fetch(`${productBaseUrl}/archive-state`, {
+              method: 'PUT',
+              headers,
+              body: JSON.stringify({
+                items: chunk.map((barcode) => ({ barcode, archived: true }))
+              }),
+              signal: AbortSignal.timeout(20000)
+            });
+            if (r.ok) {
+              archivedCount += chunk.length;
+            }
+          })
+        );
+      }
+    }
+
+    return {
+      zeroedCount: zeroPayload.length,
+      archivedCount,
+      batchIds
+    };
+  } catch (err) {
+    console.error('[reconcileMarketplaceStaleOnSaleInventory trendyol error]', err);
+    return { zeroedCount: 0, archivedCount: 0, batchIds: [] };
+  }
 }
 
 export async function publishProductsToMarketplace(params: {
@@ -461,16 +686,18 @@ export async function pullOrdersFromMarketplace(
 
   try {
     if (account.marketplace === 'trendyol') {
-      const url = `https://apigw.trendyol.com/integration/order/sellers/${account.supplierOrMerchantId}/orders?size=50&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
+      const url = `https://apigw.trendyol.com/integration/order/sellers/${account.supplierOrMerchantId}/orders?size=100&orderByField=PackageLastModifiedDate&orderByDirection=DESC`;
       const res = await fetch(url, {
         headers: getTrendyolAuthHeaders(account),
-        signal: AbortSignal.timeout(8000)
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15000)
       });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.content)) {
           return data.content.map((pkg: any) => ({
             orderNumber: String(pkg.orderNumber || pkg.id),
+            packageNumber: pkg.id ? String(pkg.id) : undefined,
             marketplace: 'trendyol' as const,
             customerName: `${pkg.customerFirstName || ''} ${pkg.customerLastName || ''}`.trim() || 'Trendyol Müşterisi',
             customerEmail: pkg.customerEmail || '',
@@ -483,11 +710,13 @@ export async function pullOrdersFromMarketplace(
             cargoBarcode: String(pkg.cargoTrackingNumber || pkg.orderNumber),
             totalAmount: Number(pkg.totalPrice || 0),
             status:
-              pkg.status === 'Delivered'
+              pkg.status === 'Cancelled' || pkg.status === 'UnSupplied'
+                ? 'cancelled'
+                : pkg.status === 'Delivered'
                 ? 'delivered'
                 : pkg.status === 'Shipped'
                 ? 'shipped'
-                : pkg.status === 'Created'
+                : pkg.status === 'Created' || pkg.status === 'Awaiting'
                 ? 'pending'
                 : 'ready_to_ship',
             orderDate: pkg.orderDate ? new Date(pkg.orderDate).toISOString() : new Date().toISOString(),

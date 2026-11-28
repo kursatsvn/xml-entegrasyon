@@ -7,8 +7,10 @@ import { mergeTenantGeneralSettings } from '@/lib/general-settings';
 import {
   pullOrdersFromMarketplace,
   publishProductsToMarketplace,
+  reconcileMarketplaceStaleOnSaleInventory,
   syncPriceAndInventoryToMarketplace
 } from '@/lib/marketplace-api';
+import { reconcilePulledOrdersAndStock } from '@/lib/order-stock';
 import { Product } from '@/types/sopyo';
 
 export const dynamic = 'force-dynamic';
@@ -95,10 +97,17 @@ export async function GET(req: NextRequest) {
       );
 
       // 1. Aktif XML kaynaklarını çek & AI korumasından geçir
+      const removedFromXmlForTenant: Product[] = [];
       for (const src of sources) {
         try {
           const existing = db.products.filter((p) => p.tenantId === tenant.id);
-          const { products, report, totalInXml, totalVariantsInXml } = await syncXmlFeedProducts({
+          const {
+            products,
+            removedProducts,
+            report,
+            totalInXml,
+            totalVariantsInXml
+          } = await syncXmlFeedProducts({
             xmlSource: src,
             existingProducts: existing,
             limit: 0
@@ -106,8 +115,17 @@ export async function GET(req: NextRequest) {
           src.totalProductCount = totalInXml;
           src.totalVariantCount = totalVariantsInXml;
           src.lastCheckedAt = new Date().toISOString();
-          if ((report.deletedCount || 0) > 0) {
+          if (removedProducts.length > 0 || (report.deletedCount || 0) > 0) {
             anyDeletedFromXml = true;
+            for (const rp of removedProducts) {
+              removedFromXmlForTenant.push({
+                ...rp,
+                status: 'passive',
+                totalXmlStock: 0,
+                netAvailableStock: 0,
+                variants: rp.variants.map((v) => ({ ...v, xmlStock: 0, netStock: 0 }))
+              });
+            }
           }
 
           const others = db.products.filter(
@@ -116,7 +134,7 @@ export async function GET(req: NextRequest) {
           db.products = [...others, ...products];
           db.xmlReports.unshift(report);
           summary.push(
-            `${tenant.name} / ${src.name}: ${products.length} temiz ürün senkronize edildi (XML Toplam: ${totalInXml})`
+            `${tenant.name} / ${src.name}: ${products.length} temiz ürün senkronize edildi (XML Toplam: ${totalInXml}${removedProducts.length > 0 ? `, XML'den kalkan: ${removedProducts.length}` : ''})`
           );
         } catch (e: unknown) {
           console.error(`[cron xml sync error] ${tenant.id}/${src.id}`, e);
@@ -129,7 +147,7 @@ export async function GET(req: NextRequest) {
       );
       if (accounts.length === 0) continue;
 
-      // 2. Trendyol & Hepsiburada yeni siparişlerini PARALEL çek ve çapraz stok düşümü uygula
+      // 2. Trendyol & Hepsiburada yeni siparişlerini PARALEL çek, durumlarını güncelle ve çapraz stok düşümü uygula
       const orderResults = await Promise.all(
         accounts.map(async (acc) => {
           try {
@@ -145,92 +163,65 @@ export async function GET(req: NextRequest) {
       );
 
       let newOrdersSaved = 0;
+      let updatedOrdersSaved = 0;
       for (const { acc, orders } of orderResults) {
-        for (const po of orders) {
-          if (!po.orderNumber) continue;
-          const exists = db.orders.some(
-            (o) =>
-              o.tenantId === tenant.id &&
-              o.marketplace === acc.marketplace &&
-              o.orderNumber === po.orderNumber
-          );
-          if (exists) continue;
-
-          newOrdersSaved++;
-          for (const item of po.items || []) {
-            const prod = db.products.find(
-              (p) =>
-                p.tenantId === tenant.id &&
-                (p.stockCode === item.sku ||
-                  p.variants.some((v) => v.sku === item.sku || v.barcode === item.barcode))
-            );
-            if (prod) {
-              const deductQty = (item.quantity || 1) * (prod.stockDeductionPerSale || 1);
-              prod.reservedOrderStock += deductQty;
-              prod.netAvailableStock = Math.max(0, prod.totalXmlStock - prod.reservedOrderStock);
-              for (const v of prod.variants) {
-                if (v.sku === item.sku || v.barcode === item.barcode) {
-                  v.reservedStock += deductQty;
-                  v.netStock = Math.max(0, v.xmlStock - v.reservedStock);
-                }
-              }
-            }
-          }
-
-          db.orders.unshift({
-            id: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            tenantId: tenant.id,
-            orderNumber: po.orderNumber,
-            packageNumber: po.packageNumber,
-            marketplace: acc.marketplace,
-            customerName: po.customerName || 'Müşteri',
-            customerEmail: po.customerEmail || '',
-            customerPhone: po.customerPhone || '',
-            shippingAddress: po.shippingAddress || '',
-            shippingCity: po.shippingCity || '',
-            shippingDistrict: po.shippingDistrict || '',
-            cargoCompany: po.cargoCompany || 'Aras Kargo Marketplace',
-            cargoTrackingNumber: po.cargoTrackingNumber || '',
-            cargoBarcode: po.cargoBarcode || po.orderNumber,
-            totalAmount: po.totalAmount || 0,
-            commissionAmount: Number(((po.totalAmount || 0) * 0.2).toFixed(2)),
-            shippingCost: 65,
-            status: po.status || 'ready_to_ship',
-            invoiceStatus: 'unissued',
-            labelPrinted: false,
-            stockDeducted: true,
-            crossSyncLog: `${acc.marketplace === 'trendyol' ? 'Trendyol' : 'Hepsiburada'} siparişi otomatik çekildi -> Çapraz stok düşüldü.`,
-            items: po.items || [],
-            orderDate: po.orderDate || new Date().toISOString()
-          });
-        }
+        const rec = reconcilePulledOrdersAndStock({
+          tenantId: tenant.id,
+          marketplace: acc.marketplace,
+          pulledOrders: orders,
+          orders: db.orders,
+          products: db.products,
+          xmlSources: sources,
+          logPrefix: '3 Saatlik Otomatik'
+        });
+        newOrdersSaved += rec.newOrdersCount;
+        updatedOrdersSaved += rec.updatedOrdersCount;
       }
 
-      const tenantProducts = db.products.filter(
-        (p) => p.tenantId === tenant.id && p.status === 'active' && p.salePrice > 0
+      // Aktif + Pasif (stoğu 0 / kritik stok altında kalan) + XML'den yeni kaldırılmış TÜM ürünleri stok eşitlemeye dahil et
+      const allTenantCatalogProducts = db.products.filter((p) => p.tenantId === tenant.id);
+      const productsForInventorySync = [...allTenantCatalogProducts, ...removedFromXmlForTenant];
+
+      // Yeni ürün kartı açılışı için yalnızca aktif, fiyatı > 0 ve net stoğu > 0 olan ürünleri seç
+      const eligibleActiveProducts = allTenantCatalogProducts.filter(
+        (p) => p.status === 'active' && p.salePrice > 0 && p.netAvailableStock > 0
       );
       const tenantCats = db.categories.filter((c) => c.tenantId === tenant.id);
       const tenantBrands = db.brands.filter((b) => b.tenantId === tenant.id);
       const autoPublishChannelSet = new Set<string>(
         sources.filter((s) => s.autoPublishEnabled).flatMap((s) => s.autoPublishChannels || [])
       );
+      const managedPrefixes = sources
+        .map((s) => (s.stockCodePrefix || '').trim())
+        .filter(Boolean);
 
-      // 3. Trendyol & Hepsiburada Stok/Fiyat Eşitleme + Yeni Ürün Gönderimini PARALEL çalıştır
+      // 3. Trendyol & Hepsiburada Stok/Fiyat Eşitleme + Canlı Stoksuz/Yetim İlan Sıfırlama + Yeni Ürün Gönderimini PARALEL çalıştır
       await Promise.all(
         accounts.map(async (acc) => {
           try {
             await syncPriceAndInventoryToMarketplace({
               account: acc,
-              products: tenantProducts,
+              products: productsForInventorySync,
               useMinPrice: Boolean(tenantGs.customerUseMinPrice)
             });
+
+            const staleSweep = await reconcileMarketplaceStaleOnSaleInventory({
+              account: acc,
+              activeProducts: allTenantCatalogProducts,
+              managedPrefixes
+            });
+            if (staleSweep.zeroedCount > 0) {
+              summary.push(
+                `${tenant.name} / ${acc.marketplace}: ${staleSweep.zeroedCount} stoksuz/kaldırılmış varyant satışa kapatıldı${staleSweep.archivedCount > 0 ? ` (${staleSweep.archivedCount} yetim barkod arşivlendi)` : ''}`
+              );
+            }
 
             const channelTitle = acc.marketplace === 'trendyol' ? 'Trendyol' : 'Hepsiburada';
             const canAutoPublishChannel =
               sources.length === 0 || autoPublishChannelSet.has(channelTitle);
 
             const newUnsent = canAutoPublishChannel
-              ? tenantProducts
+              ? eligibleActiveProducts
                   .filter(
                     (p) =>
                       (acc.marketplace === 'trendyol' &&
@@ -287,10 +278,10 @@ export async function GET(req: NextRequest) {
         tenantId: tenant.id,
         type: 'xml_sync',
         channel: '3 Saatlik Otomatik XML & AI Katalog Botu',
-        summary: `3 saatlik otomatik XML senkronizasyonu tamamlandı (${tenantProducts.length} aktif temiz ürün${newOrdersSaved > 0 ? `, ${newOrdersSaved} yeni sipariş` : ''}).`,
+        summary: `3 saatlik otomatik XML senkronizasyonu tamamlandı (${eligibleActiveProducts.length} stoklu aktif ürün${newOrdersSaved > 0 ? `, ${newOrdersSaved} yeni sipariş` : ''}${updatedOrdersSaved > 0 ? `, ${updatedOrdersSaved} sipariş durumu güncellendi` : ''}).`,
         status: 'success',
         details:
-          'Yasaklı kelimeler temizlendi, çoklanan ürünler tekilleştirildi, 0 TL ürünler engellendi ve stok/fiyatlar Trendyol & Hepsiburada ile paralel eşitlendi.',
+          'Aktif, pasif ve XML\'den kalkan tüm ürünlerin stokları Trendyol & Hepsiburada ile eşitlendi; satışta kalan stoksuz/yetim varyantlar sıfırlandı ve çapraz sipariş stok düşümü uygulandı.',
         createdAt: new Date().toISOString()
       });
     }

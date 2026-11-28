@@ -28,6 +28,7 @@
 - [x] **Faz 6 — Hepsiburada API Tam Entegrasyonu (Trendyol Birebir Özellik Eşitliği)** *(Tamamlandı: 26.11.2026 — `planlar/FAZ_6_HEPSIBURADA_API_TAM_ENTEGRASYON_PLANI.md`)*
 - [x] **Faz 7 — İşlem Geri Bildirimi (Yükleniyor Popup), Navigasyon Kilidi ve Sayfadan Çıkış Koruması** *(Tamamlandı: 26.11.2026 — `planlar/FAZ_7_ISLEM_GERIBILDIRIM_VE_SAYFA_KORUMA_PLANI.md`)*
 - [x] **Faz 8 — Supabase `pg_cron` 3 Saatlik Dakik Zamanlayıcı, `/api/cron/sync` Hız Optimizasyonu ve Canlı Hepsiburada Sertleştirmeleri** *(Tamamlandı: 27.11.2026 — `planlar/FAZ_8_PG_CRON_VE_HEPSIBURADA_PERFORMANS_PLANI.md`)*
+- [x] **Faz 9 — XML'den Kalkan / Pasif Ürünlerin Pazaryerinde Sıfırlanması, Canlı Yetim Barkod Kalkanı ve Çapraz Sipariş Kritik Stok Koruması** *(Tamamlandı: 29.11.2026 — `planlar/FAZ_9_STOK_SIFIRLAMA_VE_CAPRAZ_SIPARIS_KORUMASI.md`)*
 
 ---
 

@@ -159,6 +159,7 @@ export async function syncXmlFeedProducts(params: {
   limit?: number;
 }): Promise<{
   products: Product[];
+  removedProducts: Product[];
   report: XmlSyncReport;
   totalInXml: number;
   totalVariantsInXml: number;
@@ -171,14 +172,17 @@ export async function syncXmlFeedProducts(params: {
   const tagMap = xmlSource.customTagMapping;
   const rawProducts = extractRawProductsByMapping(parsed, tagMap?.productNode);
 
+  const existingById = new Map<string, Product>();
   const existingByCode = new Map<string, Product>();
+  const existingByExternalId = new Map<string, Product>();
   for (const ep of existingProducts) {
+    existingById.set(ep.id, ep);
     existingByCode.set(ep.stockCode, ep);
+    if (ep.xmlSourceId === xmlSource.id && ep.externalId) {
+      existingByExternalId.set(ep.externalId, ep);
+    }
   }
 
-  const stockUpdatedSkus: string[] = [];
-  const priceUpdatedSkus: string[] = [];
-  const newlyAddedSkus: string[] = [];
   const seenStockCodes = new Set<string>();
 
   let totalVariantsInXml = 0;
@@ -244,15 +248,41 @@ export async function syncXmlFeedProducts(params: {
     );
     const prefix = xmlSource.stockCodePrefix || '';
     const baseStockCode = rawBaseSku.startsWith(prefix) ? rawBaseSku : `${prefix}${rawBaseSku}`;
-    const stockCode = seenStockCodes.has(baseStockCode)
-      ? `${baseStockCode}-${externalId}-${prodIdx}`
-      : baseStockCode;
+
+    // Önce UrunKartiID (externalId) üzerinden mevcut ürünü bul ki XML içi sıra (index) değişse bile
+    // stockCode, EAN-13 barkod ve rezerve sipariş stoğu asla kaymasın / sıfırlanmasın.
+    const existingByExt = externalId ? existingByExternalId.get(externalId) : undefined;
+    let stockCode: string;
+    if (existingByExt && !seenStockCodes.has(existingByExt.stockCode)) {
+      stockCode = existingByExt.stockCode;
+    } else if (!seenStockCodes.has(baseStockCode)) {
+      stockCode = baseStockCode;
+    } else {
+      const candidate = `${baseStockCode}-${externalId}`;
+      if (!seenStockCodes.has(candidate)) {
+        stockCode = candidate;
+      } else {
+        let collisionSeq = 2;
+        while (seenStockCodes.has(`${candidate}-${collisionSeq}`)) {
+          collisionSeq++;
+        }
+        stockCode = `${candidate}-${collisionSeq}`;
+      }
+    }
     seenStockCodes.add(stockCode);
 
-    const existingProd = existingByCode.get(stockCode);
+    const existingProd = existingByExt || existingByCode.get(stockCode);
+    if (!existingProd && xmlSource.disableNewProducts) {
+      continue;
+    }
+
     let uniqueProdId = existingProd?.id || `prod-${externalId}-${stockCode}`;
     if (usedProductIds.has(uniqueProdId)) {
-      uniqueProdId = `prod-${externalId}-${stockCode}-${prodIdx}`;
+      let idSeq = 2;
+      while (usedProductIds.has(`${uniqueProdId}-${idSeq}`)) {
+        idSeq++;
+      }
+      uniqueProdId = `${uniqueProdId}-${idSeq}`;
     }
     usedProductIds.add(uniqueProdId);
     const variants: ProductVariant[] = [];
@@ -270,27 +300,28 @@ export async function syncXmlFeedProducts(params: {
           ? `${prefix}${varSkuRaw}-${extVarId}`
           : stockCode;
 
+      const existingVariant = existingProd?.variants.find(
+        (v) => v.externalVariantId === extVarId || v.sku === varSku
+      );
+
       const rawBarcode = String(readMappedValue(rv, tagMap?.barcode, ['Barkod']) || '');
       const barcode =
         xmlSource.generateBarcode || !rawBarcode
-          ? generateUniqueEan13(`${xmlSource.tenantId}-${stockCode}-${extVarId}`)
+          ? existingVariant?.barcode ||
+            generateUniqueEan13(`${xmlSource.tenantId}-${stockCode}-${extVarId}`)
           : rawBarcode;
 
       const rawXmlStock = Math.max(
         0,
         Math.floor(parseNumber(readMappedValue(rv, tagMap?.stock, ['StokAdedi'])))
       );
-      // Kritik stok kontrolü: <= criticalStockAmount ise 0 kabul et
-      const effectiveXmlStock =
-        xmlSource.criticalStockEnabled && rawXmlStock <= xmlSource.criticalStockAmount
-          ? 0
-          : rawXmlStock;
-
-      const existingVariant = existingProd?.variants.find(
-        (v) => v.externalVariantId === extVarId || v.sku === varSku
-      );
       const reservedStock = existingVariant?.reservedStock || 0;
-      const netStock = Math.max(0, effectiveXmlStock - reservedStock);
+      const afterReserveRaw = Math.max(0, rawXmlStock - reservedStock);
+      // Kritik stok kontrolü: net kalan stok <= criticalStockAmount ise pazaryerine 0 kabul et
+      const netStock =
+        xmlSource.criticalStockEnabled && afterReserveRaw <= xmlSource.criticalStockAmount
+          ? 0
+          : afterReserveRaw;
 
       const variantXmlVat = parseNumber(
         readMappedValue(rv, tagMap?.vatRate, ['KdvOrani']) ??
@@ -400,18 +431,6 @@ export async function syncXmlFeedProducts(params: {
       ? '⚠️ Ürünün bazı varyantlarında XML fiyatı 0,00 TL! Sıfır fiyatlı varyantlar gönderilmez, fiyat giriniz.'
       : undefined;
 
-    if (!existingProd) {
-      if (xmlSource.disableNewProducts) continue;
-      newlyAddedSkus.push(stockCode);
-    } else {
-      if (existingProd.totalXmlStock !== totalXmlStock) {
-        stockUpdatedSkus.push(stockCode);
-      }
-      if (existingProd.salePrice !== primaryVar.salePrice) {
-        priceUpdatedSkus.push(stockCode);
-      }
-    }
-
     syncedProducts.push({
       id: uniqueProdId,
       tenantId: xmlSource.tenantId,
@@ -461,7 +480,9 @@ export async function syncXmlFeedProducts(params: {
       netAvailableStock,
       trendyolSyncStatus:
         aiSanitized.isProhibitedProduct || isAllZeroPrice || hasZeroPriceVariant
-          ? 'error'
+          ? existingProd?.trendyolSyncStatus === 'synced'
+            ? 'synced'
+            : 'error'
           : existingProd?.trendyolSyncStatus || 'not_sent',
       trendyolErrorMessage:
         (aiSanitized.isProhibitedProduct ? `🛡️ AI İhlal Koruması: ${aiSanitized.prohibitedReason}` : undefined) ||
@@ -469,7 +490,9 @@ export async function syncXmlFeedProducts(params: {
         existingProd?.trendyolErrorMessage,
       hepsiburadaSyncStatus:
         aiSanitized.isProhibitedProduct || isAllZeroPrice || hasZeroPriceVariant
-          ? 'error'
+          ? existingProd?.hepsiburadaSyncStatus === 'synced'
+            ? 'synced'
+            : 'error'
           : existingProd?.hepsiburadaSyncStatus || 'not_sent',
       hepsiburadaErrorMessage:
         (aiSanitized.isProhibitedProduct ? `🛡️ AI İhlal Koruması: ${aiSanitized.prohibitedReason}` : undefined) ||
@@ -486,12 +509,43 @@ export async function syncXmlFeedProducts(params: {
   const dedupResult = sanitizeAndDeduplicateCatalog(syncedProducts);
   const finalProducts = dedupResult.products;
 
-  const deletedSkus = [
-    ...existingProducts
-      .filter((ep) => ep.xmlSourceId === xmlSource.id && !seenStockCodes.has(ep.stockCode))
-      .map((ep) => ep.stockCode),
-    ...dedupResult.duplicateRemovedSkus
-  ];
+  const stockUpdatedSkus: string[] = [];
+  const priceUpdatedSkus: string[] = [];
+  const newlyAddedSkus: string[] = [];
+  const finalIds = new Set<string>();
+  const finalStockCodes = new Set<string>();
+
+  for (const fp of finalProducts) {
+    finalIds.add(fp.id);
+    finalStockCodes.add(fp.stockCode);
+    const prev = existingById.get(fp.id) || existingByCode.get(fp.stockCode);
+    if (!prev) {
+      newlyAddedSkus.push(fp.stockCode);
+    } else {
+      if (
+        prev.totalXmlStock !== fp.totalXmlStock ||
+        prev.netAvailableStock !== fp.netAvailableStock
+      ) {
+        stockUpdatedSkus.push(fp.stockCode);
+      }
+      if (prev.salePrice !== fp.salePrice) {
+        priceUpdatedSkus.push(fp.stockCode);
+      }
+    }
+  }
+
+  // Yalnızca tam XML senkronizasyonunda (limit === 0) gerçekten XML'den kaldırılmış ürünleri tespit et
+  // ki pazaryerlerinde stokları anında 0'a çekilebilsin.
+  const removedProducts: Product[] =
+    limit === 0
+      ? existingProducts.filter(
+          (ep) =>
+            ep.xmlSourceId === xmlSource.id &&
+            !finalIds.has(ep.id) &&
+            !finalStockCodes.has(ep.stockCode)
+        )
+      : [];
+  const deletedSkus = removedProducts.map((ep) => ep.stockCode);
 
   const report: XmlSyncReport = {
     id: `rep-${Date.now()}`,
@@ -515,6 +569,7 @@ export async function syncXmlFeedProducts(params: {
 
   return {
     products: finalProducts,
+    removedProducts,
     report,
     totalInXml: rawProducts.length,
     totalVariantsInXml

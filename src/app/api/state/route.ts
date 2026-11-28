@@ -18,9 +18,11 @@ import {
   fetchLiveTrendyolProducts,
   publishProductsToMarketplace,
   pullOrdersFromMarketplace,
+  reconcileMarketplaceStaleOnSaleInventory,
   syncPriceAndInventoryToMarketplace,
   testMarketplaceConnection
 } from '@/lib/marketplace-api';
+import { reconcilePulledOrdersAndStock } from '@/lib/order-stock';
 import {
   approveHepsiburadaPreMatch,
   checkHepsiburadaImportStatus,
@@ -305,13 +307,15 @@ export async function POST(req: NextRequest) {
             }
           }
           for (const v of prod.variants) {
-            const effStock =
-              savedSource.criticalStockEnabled && v.xmlStock <= savedSource.criticalStockAmount
+            const afterReserveRaw = Math.max(0, v.xmlStock - v.reservedStock);
+            v.netStock =
+              savedSource.criticalStockEnabled && afterReserveRaw <= savedSource.criticalStockAmount
                 ? 0
-                : v.xmlStock;
-            v.netStock = Math.max(0, effStock - v.reservedStock);
+                : afterReserveRaw;
           }
           prod.netAvailableStock = prod.variants.reduce((a, b) => a + b.netStock, 0);
+          prod.status =
+            prod.netAvailableStock > 0 && prod.salePrice > 0 ? 'active' : 'passive';
         }
       }
 
@@ -408,12 +412,17 @@ export async function POST(req: NextRequest) {
       }
 
       const existingTenantProducts = db.products.filter((p) => p.tenantId === tenantId);
-      const { products: syncedProducts, report, totalInXml, totalVariantsInXml } =
-        await syncXmlFeedProducts({
-          xmlSource,
-          existingProducts: existingTenantProducts,
-          limit
-        });
+      const {
+        products: syncedProducts,
+        removedProducts,
+        report,
+        totalInXml,
+        totalVariantsInXml
+      } = await syncXmlFeedProducts({
+        xmlSource,
+        existingProducts: existingTenantProducts,
+        limit
+      });
 
       xmlSource.totalProductCount = totalInXml;
       xmlSource.totalVariantCount = totalVariantsInXml;
@@ -484,15 +493,39 @@ export async function POST(req: NextRequest) {
       let trendyolAutoMsg = '';
       if (xmlSource.autoPublishEnabled) {
         const accounts = db.marketplaceAccounts.filter((m) => m.tenantId === tenantId && m.isActive);
-        const validProducts = syncedProducts.filter((p) => p.status === 'active' && p.salePrice > 0);
+        const zeroedRemoved = removedProducts.map((rp) => ({
+          ...rp,
+          status: 'passive' as const,
+          totalXmlStock: 0,
+          netAvailableStock: 0,
+          variants: rp.variants.map((v) => ({ ...v, xmlStock: 0, netStock: 0 }))
+        }));
+        const inventorySyncList = [...syncedProducts, ...zeroedRemoved];
+        const validProducts = syncedProducts.filter(
+          (p) => p.status === 'active' && p.salePrice > 0 && p.netAvailableStock > 0
+        );
+        const allTenantActiveCatalog = db.products.filter((p) => p.tenantId === tenantId);
+        const managedPrefixes = [(xmlSource.stockCodePrefix || '').trim()].filter(Boolean);
         const tenantCats = db.categories.filter((c) => c.tenantId === tenantId);
         const tenantBrands = db.brands.filter((b) => b.tenantId === tenantId);
 
         for (const acc of accounts) {
-          // 1. Mevcut ürünlerin stok ve fiyatlarını güncelle
-          await syncPriceAndInventoryToMarketplace({ account: acc, products: validProducts });
+          // 1. Aktif + Pasif (0 stok) + XML'den kalkan ürünlerin stok ve fiyatlarını güncelle
+          await syncPriceAndInventoryToMarketplace({
+            account: acc,
+            products: inventorySyncList
+          });
 
-          // 2. Yeni eklenen / henüz gönderilmemiş veya fiyatı yeni girilmiş (pending) ürünleri otomatik Trendyol'a gönder
+          // 1B. Canlıda açık kalmış stoksuz / yetim varyantları da satışa kapat
+          if (limit === 0) {
+            await reconcileMarketplaceStaleOnSaleInventory({
+              account: acc,
+              activeProducts: allTenantActiveCatalog,
+              managedPrefixes
+            });
+          }
+
+          // 2. Yeni eklenen / henüz gönderilmemiş veya fiyatı yeni girilmiş (pending) ürünleri otomatik pazaryerine gönder
           const unsent = validProducts.filter(
             (p) =>
               (acc.marketplace === 'trendyol' && (p.trendyolSyncStatus === 'not_sent' || p.trendyolSyncStatus === 'pending')) ||
@@ -518,10 +551,10 @@ export async function POST(req: NextRequest) {
               }
             }
             if (acc.marketplace === 'trendyol') {
-              trendyolAutoMsg = ` | Trendyol'a ${pubRes.successCount} yeni ürün ve ${validProducts.length} ürün stok/fiyatı otomatik gönderildi.`;
+              trendyolAutoMsg = ` | Trendyol'a ${pubRes.successCount} yeni ürün ve ${inventorySyncList.length} ürün stok/fiyatı otomatik gönderildi.`;
             }
           } else if (acc.marketplace === 'trendyol') {
-            trendyolAutoMsg = ` | Trendyol'da ${validProducts.length} ürünün stok ve fiyatları otomatik güncellendi.`;
+            trendyolAutoMsg = ` | Trendyol'da ${inventorySyncList.length} ürünün stok ve fiyatları otomatik güncellendi.`;
           }
         }
       }
@@ -1095,8 +1128,13 @@ export async function POST(req: NextRequest) {
             m.marketplace.toLowerCase() === targetMarketplace.toLowerCase())
       );
 
+      const managedPrefixes = db.xmlSources
+        .filter((s) => s.tenantId === tenantId)
+        .map((s) => (s.stockCodePrefix || '').trim())
+        .filter(Boolean);
       const batchIds: string[] = [];
       let totalSuccess = 0;
+      let totalStaleZeroed = 0;
       const allErrors: { stockCode: string; title: string; marketplace: string; message: string }[] = [];
       for (const acc of accounts) {
         const res = await syncPriceAndInventoryToMarketplace({
@@ -1104,6 +1142,12 @@ export async function POST(req: NextRequest) {
           products: tenantProducts,
           useMinPrice: Boolean(tenantGs?.customerUseMinPrice)
         });
+        const sweepRes = await reconcileMarketplaceStaleOnSaleInventory({
+          account: acc,
+          activeProducts: tenantProducts,
+          managedPrefixes
+        });
+        totalStaleZeroed += sweepRes.zeroedCount;
         batchIds.push(res.remoteBatchId);
         totalSuccess = Math.max(totalSuccess, res.successCount);
         allErrors.push(...res.errors);
@@ -1141,7 +1185,7 @@ export async function POST(req: NextRequest) {
         ok: true,
         message:
           allErrors.length === 0
-            ? `${totalSuccess} ürünün güncel stok ve fiyatları ${targetMarketplace} kanallarına başarıyla gönderildi!`
+            ? `${totalSuccess} ürünün güncel stok ve fiyatları ${targetMarketplace} kanallarına başarıyla gönderildi${totalStaleZeroed > 0 ? ` (${totalStaleZeroed} stoksuz/yetim varyant satışa kapatıldı)` : ''}!`
             : `Stok & fiyat güncelleme tamamlandı: ${totalSuccess} başarılı, ${allErrors.length} hata döndü.`,
         batch: newBatch
       });
@@ -1152,70 +1196,34 @@ export async function POST(req: NextRequest) {
       const currentTenant = db.tenants.find((t) => t.id === tenantId);
       const tenantGs = currentTenant ? mergeTenantGeneralSettings(currentTenant) : null;
       const accounts = db.marketplaceAccounts.filter((m) => m.tenantId === tenantId && m.isActive);
+      const tenantSources = db.xmlSources.filter((s) => s.tenantId === tenantId);
       let newOrdersCount = 0;
-      const affectedProductsByChannel: { sourceMarketplace: string; product: Product }[] = [];
+      let updatedOrdersCount = 0;
+      const affectedProductsMap = new Map<string, Product>();
 
-      for (const acc of accounts) {
-        const pulled = await pullOrdersFromMarketplace(acc, {
-          includePaymentAwaiting: Boolean(tenantGs?.customerHBWaitingOrderStatus)
+      const pulledByAccount = await Promise.all(
+        accounts.map(async (acc) => ({
+          acc,
+          pulled: await pullOrdersFromMarketplace(acc, {
+            includePaymentAwaiting: Boolean(tenantGs?.customerHBWaitingOrderStatus)
+          })
+        }))
+      );
+
+      for (const { acc, pulled } of pulledByAccount) {
+        const rec = reconcilePulledOrdersAndStock({
+          tenantId,
+          marketplace: acc.marketplace,
+          pulledOrders: pulled,
+          orders: db.orders,
+          products: db.products,
+          xmlSources: tenantSources,
+          logPrefix: 'Canlı API'
         });
-        for (const po of pulled) {
-          if (!po.orderNumber) continue;
-          const exists = db.orders.some(
-            (o) =>
-              o.tenantId === tenantId &&
-              o.marketplace === acc.marketplace &&
-              o.orderNumber === po.orderNumber
-          );
-          if (!exists) {
-            newOrdersCount++;
-            // Stoktan düş
-            for (const item of po.items || []) {
-              const prod = db.products.find(
-                (p) =>
-                  p.tenantId === tenantId &&
-                  (p.stockCode === item.sku || p.variants.some((v) => v.sku === item.sku || v.barcode === item.barcode))
-              );
-              if (prod) {
-                const deductQty = item.quantity * (prod.stockDeductionPerSale || 1);
-                prod.reservedOrderStock += deductQty;
-                prod.netAvailableStock = Math.max(0, prod.totalXmlStock - prod.reservedOrderStock);
-                for (const v of prod.variants) {
-                  if (v.sku === item.sku || v.barcode === item.barcode) {
-                    v.reservedStock += deductQty;
-                    v.netStock = Math.max(0, v.xmlStock - v.reservedStock);
-                  }
-                }
-                affectedProductsByChannel.push({ sourceMarketplace: acc.marketplace, product: prod });
-              }
-            }
-            db.orders.unshift({
-              id: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              tenantId,
-              orderNumber: po.orderNumber,
-              packageNumber: po.packageNumber,
-              marketplace: acc.marketplace,
-              customerName: po.customerName || 'Müşteri',
-              customerEmail: po.customerEmail || '',
-              customerPhone: po.customerPhone || '',
-              shippingAddress: po.shippingAddress || '',
-              shippingCity: po.shippingCity || '',
-              shippingDistrict: po.shippingDistrict || '',
-              cargoCompany: po.cargoCompany || 'Aras Kargo Marketplace',
-              cargoTrackingNumber: po.cargoTrackingNumber || '',
-              cargoBarcode: po.cargoBarcode || po.orderNumber,
-              totalAmount: po.totalAmount || 0,
-              commissionAmount: Number(((po.totalAmount || 0) * 0.2).toFixed(2)),
-              shippingCost: 65,
-              status: po.status || 'ready_to_ship',
-              invoiceStatus: 'unissued',
-              labelPrinted: false,
-              stockDeducted: true,
-              crossSyncLog: `${acc.marketplace === 'trendyol' ? 'Trendyol' : 'Hepsiburada'} siparişi çekildi -> Diğer pazaryeri stoğu otomatik düşüldü.`,
-              items: po.items || [],
-              orderDate: po.orderDate || new Date().toISOString()
-            });
-          }
+        newOrdersCount += rec.newOrdersCount;
+        updatedOrdersCount += rec.updatedOrdersCount;
+        for (const p of rec.affectedProducts) {
+          affectedProductsMap.set(p.id, p);
         }
       }
 
@@ -1225,16 +1233,29 @@ export async function POST(req: NextRequest) {
         if (sampleProd) {
           const mkt = (body.marketplace || 'trendyol') as 'trendyol' | 'hepsiburada';
           const otherMkt = mkt === 'trendyol' ? 'Hepsiburada' : 'Trendyol';
+          const src = tenantSources.find((s) => s.id === sampleProd.xmlSourceId);
           const deductQty = sampleProd.stockDeductionPerSale || 1;
-          sampleProd.reservedOrderStock += deductQty;
-          sampleProd.netAvailableStock = Math.max(0, sampleProd.totalXmlStock - sampleProd.reservedOrderStock);
           if (sampleProd.variants[0]) {
             sampleProd.variants[0].reservedStock += deductQty;
-            sampleProd.variants[0].netStock = Math.max(
+            const afterRes = Math.max(
               0,
               sampleProd.variants[0].xmlStock - sampleProd.variants[0].reservedStock
             );
+            sampleProd.variants[0].netStock =
+              src?.criticalStockEnabled && afterRes <= src.criticalStockAmount ? 0 : afterRes;
           }
+          sampleProd.reservedOrderStock = sampleProd.variants.reduce(
+            (sum, v) => sum + v.reservedStock,
+            0
+          );
+          sampleProd.netAvailableStock = sampleProd.variants.reduce(
+            (sum, v) => sum + v.netStock,
+            0
+          );
+          if (sampleProd.netAvailableStock <= 0) {
+            sampleProd.status = 'passive';
+          }
+          affectedProductsMap.set(sampleProd.id, sampleProd);
 
           const orderNum = String(Math.floor(11830000000 + Math.random() * 9000000));
           const price =
@@ -1293,35 +1314,32 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Gerçek siparişten düşülen stokları karşı pazaryerine anında ilet
-      if (affectedProductsByChannel.length > 0) {
-        for (const otherAcc of accounts) {
-          const toSync = affectedProductsByChannel
-            .filter((x) => x.sourceMarketplace !== otherAcc.marketplace)
-            .map((x) => x.product);
-          if (toSync.length > 0) {
-            await syncPriceAndInventoryToMarketplace({
-              account: otherAcc,
-              products: toSync,
+      // Siparişten düşülen veya iptalden iade edilen stokları TÜM aktif pazaryerlerine (kaynak + karşı kanal) anında ilet
+      // Böylece kritik stok eşiğine (<= 3 -> 0) düşen veya çoklu adet düşen ürünler kaynak pazaryerinde de anında kapanır.
+      const affectedProducts = Array.from(affectedProductsMap.values());
+      if (affectedProducts.length > 0) {
+        await Promise.all(
+          accounts.map((acc) =>
+            syncPriceAndInventoryToMarketplace({
+              account: acc,
+              products: affectedProducts,
               useMinPrice: Boolean(tenantGs?.customerUseMinPrice)
-            });
-          }
-        }
+            })
+          )
+        );
       }
 
       await writeDbAsync(
         db,
-        affectedProductsByChannel.length > 0
-          ? { onlyProductIds: Array.from(new Set(affectedProductsByChannel.map((x) => x.product.id))) }
-          : body.simulateNewOrder
-          ? undefined
+        affectedProducts.length > 0
+          ? { onlyProductIds: affectedProducts.map((p) => p.id) }
           : { skipProducts: true }
       );
       return NextResponse.json({
         ok: true,
         message:
-          newOrdersCount > 0
-            ? `${newOrdersCount} yeni sipariş çekildi, ürün stokları otomatik düşüldü ve karşı pazaryeri stokları anında güncellendi!`
+          newOrdersCount > 0 || updatedOrdersCount > 0
+            ? `${newOrdersCount} yeni sipariş çekildi${updatedOrdersCount > 0 ? `, ${updatedOrdersCount} mevcut siparişin durumu güncellendi` : ''}, stoklar tüm pazaryerlerinde anında eşitlendi!`
             : 'Trendyol ve Hepsiburada siparişleri kontrol edildi; tüm siparişler ve stoklar güncel.'
       });
     }
