@@ -1100,7 +1100,7 @@ export default function GeneralSettingsPanel({
               onChange: (c) => updateGs('aiHubReportAlertStatus', c)
             })}
 
-            {/* ==================== 8. ÜRÜN AYARLARI (1 Alan) ==================== */}
+            {/* ==================== 8. ÜRÜN & KÂRLILIK AYARLARI ==================== */}
             {renderToggleRow({
               group: 'productSettings',
               id: 'combineProductCommonPrice',
@@ -1108,6 +1108,100 @@ export default function GeneralSettingsPanel({
               checked: gs.combineProductCommonPrice,
               onChange: (c) => updateGs('combineProductCommonPrice', c)
             })}
+            {renderToggleRow({
+              group: 'marketplace',
+              id: 'profitIncludeWithholdingTax',
+              title: '%1 E-Ticaret Stopajını Taban Fiyat (P_min) Hesabına Dahil Et:',
+              description:
+                'Varsayılan olarak açıktır (9284 sayılı CB Kararı). Stopajı vergi mahsubunda kullandığınız için satış fiyatına yansıtmak istemiyorsanız kapatabilirsiniz.',
+              checked: gs.profitIncludeWithholdingTax !== false,
+              onChange: (c) => updateGs('profitIncludeWithholdingTax', c)
+            })}
+            {renderToggleRow({
+              group: 'marketplace',
+              id: 'profitIsSameDayShipping',
+              title: 'Bugün Kargoda / Hızlı Kargo Hizmet Bedeli İndirimi (4,99 TL KDV Hariç):',
+              description:
+                'Aktif olduğunda Trendyol platform hizmet bedeli 10,99 TL yerine 4,99 TL (KDV hariç) üzerinden hesaplanır.',
+              checked: Boolean(gs.profitIsSameDayShipping),
+              onChange: (c) => updateGs('profitIsSameDayShipping', c)
+            })}
+            {matches('marketplace', 'Varsayılan Kârlılık Taban Fiyat Stopaj Paketleme İade') && (
+              <li className="px-4 sm:px-6 py-4 grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
+                <div className="md:col-span-5">
+                  <div className="text-xs font-bold text-slate-800">
+                    Varsayılan Kârlılık &amp; Taban Fiyat Parametreleri:
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Canlı komisyon çekilmemiş ürünlerde kullanılan mağaza varsayılanlarıdır.
+                  </p>
+                </div>
+                <div className="md:col-span-7 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Paketleme (₺)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.5"
+                      value={gs.profitDefaultPackagingCostExclVat ?? 5}
+                      onChange={(e) =>
+                        updateGs('profitDefaultPackagingCostExclVat', Number(e.target.value) || 0)
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      İade Karşılığı (%)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={40}
+                      step="0.5"
+                      value={gs.profitDefaultReturnRatePct ?? 3}
+                      onChange={(e) =>
+                        updateGs('profitDefaultReturnRatePct', Number(e.target.value) || 0)
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Min Net Kâr (₺)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="1"
+                      value={gs.profitDefaultMinProfitTl ?? 25}
+                      onChange={(e) =>
+                        updateGs('profitDefaultMinProfitTl', Number(e.target.value) || 0)
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                      Min Net Marj (%)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={80}
+                      step="1"
+                      value={gs.profitDefaultMinProfitPct ?? 10}
+                      onChange={(e) =>
+                        updateGs('profitDefaultMinProfitPct', Number(e.target.value) || 0)
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold"
+                    />
+                  </div>
+                </div>
+              </li>
+            )}
           </ul>
 
           {/* Alt Sabit Kaydet Çubuğu */}

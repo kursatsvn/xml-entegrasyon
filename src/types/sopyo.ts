@@ -92,6 +92,15 @@ export interface TenantGeneralSettings {
 
   // 8. Ürün Ayarları (filter-productSettings)
   combineProductCommonPrice: boolean;
+
+  // 9. Kârlılık & Taban Fiyat Ayarları (Faz 11 — %1 Stopaj varsayılan açık, kapatılabilir)
+  profitIncludeWithholdingTax?: boolean;
+  profitDefaultPackagingCostExclVat?: number;
+  profitDefaultReturnRatePct?: number;
+  profitDefaultMinProfitTl?: number;
+  profitDefaultMinProfitPct?: number;
+  profitDefaultCommissionPct?: number;
+  profitIsSameDayShipping?: boolean;
 }
 
 export interface Tenant {

@@ -7,6 +7,7 @@ import { apiPost } from '@/lib/api-client';
 import { formatTrDateTime } from '@/lib/date-format';
 import { useOperation } from '@/components/ui/OperationFeedbackContext';
 import HepsiburadaLivePanel from '@/components/views/HepsiburadaLivePanel';
+import ProfitIntelligencePanel from '@/components/views/ProfitIntelligencePanel';
 import {
   Send,
   RefreshCw,
@@ -1615,6 +1616,9 @@ export default function BulkAndRobotView({
       {/* 4. FİYAT REKABET ROBOTU (BUYBOX) */}
       {tab === 'robot' && (
         <div className="space-y-4">
+          {/* Faz 11: Tam Doğruluklu Kârlılık, Taban Fiyat & Barem Ölü Bölge Motoru */}
+          <ProfitIntelligencePanel notify={notify} />
+
           <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div>
               <h3 className="text-base font-bold text-slate-900">

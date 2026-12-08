@@ -1344,6 +1344,77 @@ export async function fetchHepsiburadaBuyboxOrders(params: {
 }
 
 /**
+ * 9B. Hepsiburada Canlı Ürün Bazlı Komisyon & Ödeme Vadesi Sorgulama (Faz 11)
+ * Resmi uç nokta: GET /commissions/merchantid/{merchantId}?skuList={hbSku1},... (max 50 SKU / istek)
+ */
+export async function fetchHepsiburadaCommissions(params: {
+  account: MarketplaceAccount;
+  hbSkus: string[];
+}): Promise<{
+  ok: boolean;
+  items: {
+    hepsiburadaSku: string;
+    merchantSku: string;
+    rate: number;
+    paymentTermInDays?: number;
+    price?: number;
+  }[];
+  checkedCount: number;
+}> {
+  const { account, hbSkus } = params;
+  const merchantId = (account.supplierOrMerchantId || '').trim();
+  const unique = Array.from(
+    new Set(
+      hbSkus
+        .map((s) => s.trim())
+        .filter((s) => /^HB[A-Z0-9]+$/i.test(s))
+    )
+  );
+  if (!merchantId || unique.length === 0) {
+    return { ok: true, items: [], checkedCount: 0 };
+  }
+
+  const items: {
+    hepsiburadaSku: string;
+    merchantSku: string;
+    rate: number;
+    paymentTermInDays?: number;
+    price?: number;
+  }[] = [];
+
+  for (let i = 0; i < unique.length; i += 50) {
+    const chunk = unique.slice(i, i + 50);
+    const query = encodeURIComponent(chunk.join(','));
+    const res = await hepsiburadaFetch<any>(
+      account,
+      'listing',
+      `/commissions/merchantid/${encodeURIComponent(merchantId)}?skuList=${query}`,
+      { timeoutMs: 12000 }
+    );
+    if (res.ok && Array.isArray(res.data?.commissions)) {
+      for (const row of res.data.commissions) {
+        const rate = Number(row?.rate);
+        if (!Number.isFinite(rate) || rate < 0 || rate > 80) continue;
+        items.push({
+          hepsiburadaSku: String(row.hepsiburadaSku || '').trim(),
+          merchantSku: String(row.merchantSku || '').trim(),
+          rate,
+          paymentTermInDays:
+            row.paymentTermInDays !== undefined ? Number(row.paymentTermInDays) : undefined,
+          price: row.price !== undefined ? Number(row.price) : undefined
+        });
+      }
+    }
+    // 240 req/dk limitini koru
+    if (i + 50 < unique.length) {
+      await new Promise((r) => setTimeout(r, 260));
+    }
+  }
+
+  return { ok: true, items, checkedCount: unique.length };
+}
+
+/**
  * 10. Canlı Hepsiburada Sipariş ve Paket Çekme (OMS API)
  */
 export async function pullHepsiburadaOrders(

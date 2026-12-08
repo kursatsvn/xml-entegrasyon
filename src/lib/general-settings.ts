@@ -34,7 +34,7 @@ export function createDefaultGeneralSettings(
     // 1. Firma Ayarları
     customerLogo: '',
     customerSlogan: '',
-    userMail: tenant?.companyEmail || 'zekihamdicinarr@gmail.com',
+    userMail: tenant?.companyEmail || '',
 
     // 2. Fatura Ayarları
     customerInvoiceCheck: false,
@@ -113,7 +113,16 @@ export function createDefaultGeneralSettings(
     aiHubReportAlertStatus: false,
 
     // 8. Ürün Ayarları
-    combineProductCommonPrice: false
+    combineProductCommonPrice: false,
+
+    // 9. Kârlılık & Taban Fiyat Ayarları (Faz 11 — %1 Stopaj varsayılan AÇIK)
+    profitIncludeWithholdingTax: true,
+    profitDefaultPackagingCostExclVat: 5,
+    profitDefaultReturnRatePct: 3,
+    profitDefaultMinProfitTl: 25,
+    profitDefaultMinProfitPct: 10,
+    profitDefaultCommissionPct: 21,
+    profitIsSameDayShipping: false
   };
 }
 

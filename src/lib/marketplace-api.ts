@@ -1305,3 +1305,65 @@ export async function deleteLiveTrendyolProducts(params: {
     message: `2. Adım Tamamlandı: Arşivlenmiş ${deletedCount.toLocaleString('tr-TR')} adet ürün kalıcı olarak silindi (Batch: ${batchIds.slice(0, 3).join(', ') || 'Tamamlandı'}).`
   };
 }
+
+/**
+ * Trendyol Hakediş (Settlements) Servisinden Barkod Bazlı Gerçekleşen Komisyon Oranı Öğrenici (Faz 11)
+ * Resmi uç nokta: GET /integration/finance/che/sellers/{sellerId}/settlements
+ */
+export async function learnTrendyolCommissionsFromSettlements(
+  account: MarketplaceAccount,
+  lookbackDays = 30
+): Promise<{
+  ok: boolean;
+  byBarcode: Record<string, number>;
+  scannedRows: number;
+}> {
+  const sellerId = (account.supplierOrMerchantId || '').trim();
+  if (
+    account.marketplace !== 'trendyol' ||
+    !sellerId ||
+    !account.apiKey ||
+    !account.apiSecret
+  ) {
+    return { ok: false, byBarcode: {}, scannedRows: 0 };
+  }
+
+  const headers = getTrendyolAuthHeaders(account);
+  const byBarcode: Record<string, number> = {};
+  let scannedRows = 0;
+
+  const nowMs = Date.now();
+  const windowMs = 15 * 24 * 60 * 60 * 1000;
+  const totalWindows = Math.max(1, Math.min(4, Math.ceil(lookbackDays / 15)));
+
+  for (let w = 0; w < totalWindows; w++) {
+    const endDate = nowMs - w * windowMs;
+    const startDate = endDate - windowMs;
+    try {
+      const url = `https://apigw.trendyol.com/integration/finance/che/sellers/${encodeURIComponent(sellerId)}/settlements?startDate=${startDate}&endDate=${endDate}&transactionType=Sale&size=500&page=0`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!res.ok) continue;
+      const json = await res.json().catch(() => null);
+      const rows: any[] = Array.isArray(json?.content) ? json.content : [];
+      for (const row of rows) {
+        scannedRows += 1;
+        const barcode = String(row?.barcode || '').trim();
+        const rate = Number(row?.commissionRate);
+        if (!barcode || !Number.isFinite(rate) || rate <= 0 || rate > 80) continue;
+        // İlk pencere en güncel olduğundan mevcut kaydı ezme
+        if (byBarcode[barcode] === undefined) {
+          byBarcode[barcode] = rate;
+        }
+      }
+    } catch {
+      // ignore window error
+    }
+  }
+
+  return { ok: true, byBarcode, scannedRows };
+}

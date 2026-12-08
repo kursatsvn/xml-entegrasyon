@@ -1,6 +1,6 @@
 # FAZ 11 — Tam Doğruluklu Kârlılık, Taban Fiyat ($P_{\text{min}}$), Komisyon Öğrenme ve Kargo Barem Zekası Planı
 
-> **Durum:** Planlandı *(Uygulama Sırası: Faz 10A $\rightarrow$ Faz 10B $\rightarrow$ **Faz 11**)*  
+> **Durum:** **Tamamlandı (08.12.2026)** *(Migration `0011_profit_and_fee_engine` canlı Supabase'e uygulandı; `profit-intelligence.ts` birim testleri, canlı HB/TY komisyon servisleri, `/api/profit/*` uçları ve arayüz tamamlandı).*
 > **Tahmini Geliştirme Süresi:** 4 – 5 İş Günü  
 - **Taban Fiyat (`%1` Stopaj Varsayılan Açık — Mağaza Ayarından Kapatılabilir):**
   - **Kesinleşen Karar (08.12.2026):** `%1` E-Ticaret Stopajı mağaza genel ayarlarında **varsayılan olarak açık (`includeWithholdingTax = true`)** gelir; vergi mahsubu yapan ve fiyata yansıtmak istemeyen mağazalar **Firma / Mağaza Ayarları** ekranından tek tıkla kapatabilir.
