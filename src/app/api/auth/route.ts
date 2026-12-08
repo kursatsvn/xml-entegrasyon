@@ -138,6 +138,44 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // 3B. FORGOT PASSWORD (Supabase Auth resetPasswordForEmail — kullanıcı ifşasını önler)
+    if (input.action === 'forgot_password') {
+      const clientIp = getClientIp(req);
+      if (isLoginRateLimited(clientIp)) {
+        return NextResponse.json(
+          {
+            ok: false,
+            message: 'Çok fazla istek gönderildi. Lütfen 15 dakika sonra tekrar deneyin.'
+          },
+          { status: 429 }
+        );
+      }
+      recordFailedLoginAttempt(clientIp);
+
+      if (isSupabaseAuthConfigured()) {
+        try {
+          const supabase = await createSupabaseSsrServerClient();
+          const origin =
+            process.env.APP_BASE_URL?.trim() ||
+            req.headers.get('origin') ||
+            'https://xml-entegrasyon-orcin.vercel.app';
+          if (supabase) {
+            await supabase.auth.resetPasswordForEmail(input.email, {
+              redirectTo: `${origin.replace(/\/$/, '')}/reset-password`
+            });
+          }
+        } catch (err) {
+          console.error('[api/auth forgot_password error]', err);
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        message:
+          'Eğer bu e-posta adresine kayıtlı bir mağaza hesabı varsa şifre sıfırlama bağlantısı gönderildi. Lütfen gelen kutunuzu (ve spam klasörünü) kontrol edin.'
+      });
+    }
+
     const db = await readDbAsync({ skipProducts: true });
 
     // 2. LOGIN

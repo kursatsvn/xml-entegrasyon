@@ -4,7 +4,7 @@
 > **Kullanılan Yetenekler (Skills):** `saas-multi-tenant`, `architect-review`, `security-auditor`, `writing-plans`  
 > **Kullanılan Canlı MCP Denetimleri:** `supabase_mcp` (`get_advisors` Security & Performance, `execute_sql` RPC/Cron/Boyut analizi) • `vercel-plugin_vercel` (`get_project`, `get_team`, `filter_project_envs`, `get_runtime_errors`)  
 > **Hedef:** Sisteme dışarıdan gelecek **ilk ticari müşteriyi (2. kiracı/mağaza)** sıfır veri çakışması, sıfır marka/adres sızıntısı ve yüksek performansla canlıya almak.  
-> **Uygulama Durumu:** **Faz 10A Tamamlandı (08.12.2026)** • Faz 10B Sırada *(Migration `0010_tenant_scoped_rpcs_and_security` canlı Supabase'e uygulandı ve doğrulandı).*
+> **Uygulama Durumu:** **Faz 10A & Faz 10B Tamamlandı (08.12.2026)** *(Faz 10A canlı Production `bf50a63` üzerinde yayında; Faz 10B kurulum sihirbazı ve şifre sıfırlama akışı tamamlandı).*
 
 ---
 

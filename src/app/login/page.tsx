@@ -9,6 +9,8 @@ export default function LoginPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
+  const [forgotMode, setForgotMode] = useState(false);
+  const [forgotSuccess, setForgotSuccess] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingStage, setLoadingStage] = useState('');
   const [error, setError] = useState('');
@@ -27,18 +29,32 @@ export default function LoginPage() {
     e.preventDefault();
     if (loading) return;
     setLoading(true);
-    setLoadingStage('Kimlik bilgileri doğrulanıyor ve oturum açılıyor...');
+    setLoadingStage(
+      forgotMode
+        ? 'Şifre sıfırlama bağlantısı gönderiliyor...'
+        : 'Kimlik bilgileri doğrulanıyor ve oturum açılıyor...'
+    );
     setError('');
+    setForgotSuccess('');
     let redirected = false;
     try {
       const res = await fetch('/api/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'login', email: email.trim(), password })
+        body: JSON.stringify(
+          forgotMode
+            ? { action: 'forgot_password', email: email.trim() }
+            : { action: 'login', email: email.trim(), password }
+        )
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
-        setError(data.message || 'Giriş yapılamadı.');
+        setError(data.message || (forgotMode ? 'İstek gönderilemedi.' : 'Giriş yapılamadı.'));
+      } else if (forgotMode) {
+        setForgotSuccess(
+          data.message ||
+            'Şifre sıfırlama bağlantısı e-posta adresinize gönderildi. Lütfen gelen kutunuzu kontrol edin.'
+        );
       } else {
         redirected = true;
         setLoadingStage('Başarılı! Yönetim paneliniz hazırlanıyor...');
@@ -139,15 +155,25 @@ export default function LoginPage() {
           </div>
 
           <div className="mb-7">
-            <h1 className="text-2xl font-bold text-slate-900">Mağaza Paneli Girişi</h1>
+            <h1 className="text-2xl font-bold text-slate-900">
+              {forgotMode ? 'Şifre Sıfırlama' : 'Mağaza Paneli Girişi'}
+            </h1>
             <p className="text-sm text-slate-500 mt-1">
-              Yetkili e-posta adresiniz ve şifreniz ile oturum açın.
+              {forgotMode
+                ? 'Kayıtlı e-posta adresinizi girin; şifre sıfırlama bağlantısını gönderelim.'
+                : 'Yetkili e-posta adresiniz ve şifreniz ile oturum açın.'}
             </p>
           </div>
 
           {error && (
             <div className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
               {error}
+            </div>
+          )}
+
+          {forgotSuccess && (
+            <div className="mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm">
+              {forgotSuccess}
             </div>
           )}
 
@@ -170,33 +196,46 @@ export default function LoginPage() {
               </div>
             </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="block text-xs font-semibold uppercase text-slate-600">
-                  Şifre *
-                </label>
+            {!forgotMode && (
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-semibold uppercase text-slate-600">
+                    Şifre *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotMode(true);
+                      setError('');
+                      setForgotSuccess('');
+                    }}
+                    className="text-xs font-semibold text-indigo-600 hover:text-indigo-700 cursor-pointer"
+                  >
+                    Şifremi Unuttum
+                  </button>
+                </div>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                  <input
+                    type={showPass ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full pl-10 pr-10 py-2.5 rounded-lg border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPass(!showPass)}
+                    aria-label={showPass ? 'Şifreyi gizle' : 'Şifreyi göster'}
+                    className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600"
+                  >
+                    {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                <input
-                  type={showPass ? 'text' : 'password'}
-                  required
-                  autoComplete="current-password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full pl-10 pr-10 py-2.5 rounded-lg border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPass(!showPass)}
-                  aria-label={showPass ? 'Şifreyi gizle' : 'Şifreyi göster'}
-                  className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600"
-                >
-                  {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
+            )}
 
             <button
               type="submit"
@@ -204,8 +243,26 @@ export default function LoginPage() {
               className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-semibold text-sm shadow-md shadow-indigo-600/20 transition cursor-pointer flex items-center justify-center gap-2"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
-              {loading ? 'İşleniyor...' : 'Giriş Yap'}
+              {loading
+                ? 'İşleniyor...'
+                : forgotMode
+                  ? 'Sıfırlama Bağlantısı Gönder'
+                  : 'Giriş Yap'}
             </button>
+
+            {forgotMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  setForgotMode(false);
+                  setError('');
+                  setForgotSuccess('');
+                }}
+                className="w-full py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                ← Giriş Ekranına Dön
+              </button>
+            )}
           </form>
 
           <p className="mt-6 text-xs text-slate-500 text-center">

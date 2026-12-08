@@ -58,11 +58,17 @@ export const AuthSwitchTenantSchema = z
     message: 'Hedef mağaza kimliği zorunludur.'
   });
 
+export const AuthForgotPasswordSchema = z.object({
+  action: z.literal('forgot_password'),
+  email: EmailSchema
+});
+
 export const AuthActionSchema = z.discriminatedUnion('action', [
   AuthLoginSchema,
   AuthRegisterSchema,
   AuthLogoutSchema,
-  AuthSwitchTenantSchema
+  AuthSwitchTenantSchema,
+  AuthForgotPasswordSchema
 ]);
 
 // =============================================================================

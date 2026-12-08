@@ -24,6 +24,7 @@ const CatalogMappingsView = dynamic(() => import('@/components/views/CatalogMapp
 const BulkAndRobotView = dynamic(() => import('@/components/views/BulkAndRobotView'), { loading: ViewLoader });
 const OrdersAndClaimsView = dynamic(() => import('@/components/views/OrdersAndClaimsView'), { loading: ViewLoader });
 const SettingsAndAdminView = dynamic(() => import('@/components/views/SettingsAndAdminView'), { loading: ViewLoader });
+import OnboardingChecklistBanner from '@/components/views/OnboardingChecklistBanner';
 import {
   BrandMapping,
   CategoryMapping,
@@ -709,7 +710,7 @@ function SopyoDashboardShell({
                 disabled={isBusy}
                 className="hidden sm:inline-flex px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold disabled:opacity-50"
               >
-                Hesap / Yeni Mağaza Kaydı
+                Oturum Değiştir
               </button>
             </div>
           </div>
@@ -720,6 +721,16 @@ function SopyoDashboardShell({
           {/* YÖNETİM PANELİ (DASHBOARD) */}
           {route === 'dashboard' && (
             <div className="space-y-4 sm:space-y-6">
+              {/* Yeni Müşteri 4 Adımlı Kurulum Sihirbazı (Tüm adımlar tamamsa otomatik gizlenir) */}
+              <OnboardingChecklistBanner
+                tenant={data.tenant}
+                marketplaceAccounts={data.marketplaceAccounts}
+                xmlSources={data.xmlSources}
+                products={data.products}
+                categories={data.categories}
+                onNavigate={(target) => navigateTo(target)}
+              />
+
               {/* Üst Özet Kartları (Mobilde 2x2) */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm">
@@ -743,7 +754,7 @@ function SopyoDashboardShell({
                     {mappedCatCount} / {data.categories.length}
                   </div>
                   <div className="text-[11px] sm:text-xs text-slate-500 mt-1 line-clamp-2">
-                    Trendyol (+%105) & HB (+%120)
+                    Trendyol & Hepsiburada Katalog Eşleştirmesi
                   </div>
                 </div>
 
