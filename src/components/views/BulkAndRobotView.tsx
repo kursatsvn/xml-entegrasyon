@@ -75,6 +75,26 @@ export default function BulkAndRobotView({
   const [onlyUnsent, setOnlyUnsent] = useState<boolean>(false);
   const [loading, setLoading] = useState(false);
   const [selectedBatchErrors, setSelectedBatchErrors] = useState<SyncBatch | null>(null);
+  const [robotPreviewModal, setRobotPreviewModal] = useState<{
+    checkedCount: number;
+    updatedCount: number;
+    message: string;
+    previews: {
+      robotItemId: string;
+      productId: string;
+      stockCode: string;
+      title: string;
+      marketplace: 'trendyol' | 'hepsiburada';
+      oldPrice: number;
+      newPrice: number;
+      buyboxPrice: number;
+      floorPrice: number;
+      expectedNetProfitTl: number | null;
+      shouldUpdate: boolean;
+      reasonCode: string;
+      lockReason: string;
+    }[];
+  } | null>(null);
   const [showAddRobotModal, setShowAddRobotModal] = useState(false);
   const [newRobotProductId, setNewRobotProductId] = useState(products[0]?.id || '');
   const [newRobotMarketplace, setNewRobotMarketplace] = useState<'trendyol' | 'hepsiburada'>(
@@ -436,19 +456,84 @@ export default function BulkAndRobotView({
     );
   };
 
-  const handleRunPriceRobot = async () => {
+  const activeRobotCount = priceRobotItems.filter((r) => r.isActive).length;
+
+  const formatRepricingReason = (reasonCode: string, lockReason: string) => {
+    const code = lockReason && lockReason !== 'none' ? lockReason : reasonCode;
+    switch (code) {
+      case 'undercut_competitor':
+        return 'Rakibin altına inildi';
+      case 'match_competitor':
+        return 'Rakip fiyatla eşitlendi';
+      case 'up_reprice_second_seller':
+        return '2. satıcıya göre yukarı çekildi (+Kâr)';
+      case 'up_reprice_sole_seller':
+        return 'Tek satıcı — tavan fiyata çekildi (+Kâr)';
+      case 'barem_snap':
+        return 'Kargo Barem (.90) avantajı';
+      case 'floor_reached':
+        return 'Zarar sınırında (Taban Fiyat) durdu';
+      case 'emergency_floor_rescue':
+        return 'Zarar koruma — taban fiyata çıkarıldı';
+      case 'campaign_locked':
+        return 'Kampanya kilitli (Değiştirilmedi)';
+      case 'xml_drop_circuit_breaker':
+        return 'Ani XML düşüş koruması (Kilitli)';
+      case 'bot_war_cooldown':
+        return 'Bot savaşı 30 dk soğutma';
+      case 'duplicate_payload_15m_guard':
+        return '15 dk tekrar koruması';
+      default:
+        return 'Değişiklik gerekmiyor';
+    }
+  };
+
+  // 1. Aşama: Pazaryerine yazmadan canlı Buybox & fiyat değişimi önizlemesi (dryRun: true)
+  const handlePreviewPriceRobot = async () => {
     if (loading) return;
     await runOperation(
       {
-        title: 'Buybox Fiyat Rekabet Robotu Çalışıyor',
+        title: 'Buybox Fiyat Değişimleri Önizleniyor',
+        description: `Robotta aktif olan ${activeRobotCount} ürün için canlı rakip fiyatları sorgulanıyor. Henüz pazaryerinde hiçbir fiyat değiştirilmeyecektir...`,
+        mode: 'blocking'
+      },
+      async () => {
+        setLoading(true);
+        try {
+          const res = await apiPost<any>('/api/repricing/run', { dryRun: true });
+          if (res.ok) {
+            const payload = res.data || {};
+            setRobotPreviewModal({
+              checkedCount: Number(payload.checkedCount ?? 0),
+              updatedCount: Number(payload.updatedCount ?? 0),
+              message: payload.message || res.message || 'Önizleme tamamlandı.',
+              previews: Array.isArray(payload.previews) ? payload.previews : []
+            });
+          } else {
+            notify(res.message || 'Buybox önizlemesi alınamadı.', 'error');
+          }
+        } finally {
+          setLoading(false);
+        }
+      }
+    );
+  };
+
+  // 2. Aşama: Kullanıcı önizlemeyi onayladıktan sonra canlı pazaryeri fiyatlarını uygula
+  const handleApplyPriceRobot = async () => {
+    if (loading) return;
+    setRobotPreviewModal(null);
+    await runOperation(
+      {
+        title: 'Onaylanan Fiyatlar Pazaryerine Gönderiliyor',
         description:
-          'Canlı rakip Buybox fiyatları sorgulanıyor ve dip fiyat korumasıyla yeni fiyatlar iletiliyor...',
+          'Değişen fiyatlar canlı Trendyol ve Hepsiburada mağazanıza gönderiliyor ve XML Fiyat Kilidi uygulanıyor...',
         mode: 'blocking'
       },
       async ({ setStage }) => {
         setLoading(true);
         try {
-          const res = await apiPost('/api/repricing/run', {});
+          const res = await apiPost('/api/repricing/run', { dryRun: false });
           if (res.ok) {
             setStage('Güncel Buybox sıralamaları ve fiyatlar yükleniyor...');
             await onRefresh();
@@ -1629,9 +1714,9 @@ export default function BulkAndRobotView({
                 Trendyol &amp; Hepsiburada Buybox Fiyat Rekabet Robotu
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Belirlediğiniz <strong>Dip Fiyat (Min)</strong> altına asla inmeden rakip mağaza
-                fiyatlarını takip eder ve Buybox 1. sırayı kazanacak şekilde fiyatı otomatik
-                günceller.
+                Yalnızca aşağıdaki listeye eklediğiniz <strong>{activeRobotCount} aktif ürün</strong>{' '}
+                üzerinde çalışır. Önce hangi fiyatların değişeceğini önizler, siz onayladığınızda
+                canlı pazaryeri fiyatlarını günceller.
               </p>
             </div>
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto">
@@ -1643,12 +1728,14 @@ export default function BulkAndRobotView({
                 Robota Ürün Ekle
               </button>
               <button
-                onClick={handleRunPriceRobot}
-                disabled={loading}
+                onClick={handlePreviewPriceRobot}
+                disabled={loading || activeRobotCount === 0}
                 className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-                {loading ? 'Robot Çalışıyor...' : 'Robotu Şimdi Çalıştır'}
+                {loading
+                  ? 'Önizleniyor...'
+                  : `Önizle & Çalıştır (${activeRobotCount} Aktif Ürün)`}
               </button>
             </div>
           </div>
@@ -1905,6 +1992,118 @@ export default function BulkAndRobotView({
                 {loading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                 {loading ? 'Ekleniyor...' : 'Robota Ekle'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Buybox 2 Aşamalı Güvenli Önizleme & Onay Modalı (Faz 15) */}
+      {robotPreviewModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-3xl w-full overflow-hidden flex flex-col max-h-[88dvh]">
+            <div className="p-4 sm:p-5 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <h4 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                  <Bot className="w-5 h-5 text-blue-600" />
+                  Buybox Fiyat Değişimi Önizlemesi (Henüz Uygulanmadı)
+                </h4>
+                <p className="text-xs text-slate-600 mt-0.5">{robotPreviewModal.message}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRobotPreviewModal(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto flex-1">
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <tr>
+                      <th className="py-2.5 px-3 font-bold">Ürün / Pazaryeri</th>
+                      <th className="py-2.5 px-3 font-bold text-right">Mevcut Fiyat</th>
+                      <th className="py-2.5 px-3 font-bold text-right">Önerilen Fiyat</th>
+                      <th className="py-2.5 px-3 font-bold text-right">Rakip Buybox</th>
+                      <th className="py-2.5 px-3 font-bold text-right">Zarar Sınırı</th>
+                      <th className="py-2.5 px-3 font-bold">Sebep / Durum</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {robotPreviewModal.previews.map((pr) => (
+                      <tr
+                        key={pr.robotItemId}
+                        className={pr.shouldUpdate ? 'bg-blue-50/40' : 'opacity-80'}
+                      >
+                        <td className="py-2.5 px-3 max-w-[220px]">
+                          <div className="font-bold text-slate-900 truncate">{pr.title}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {pr.stockCode} •{' '}
+                            {pr.marketplace === 'trendyol' ? 'Trendyol' : 'Hepsiburada'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                          {pr.oldPrice.toFixed(2)} ₺
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-extrabold">
+                          {pr.shouldUpdate ? (
+                            <span
+                              className={
+                                pr.newPrice > pr.oldPrice
+                                  ? 'text-emerald-700'
+                                  : 'text-blue-700'
+                              }
+                            >
+                              {pr.newPrice.toFixed(2)} ₺
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">Aynı</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                          {pr.buyboxPrice > 0 ? `${pr.buyboxPrice.toFixed(2)} ₺` : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono text-indigo-700 font-semibold">
+                          {pr.floorPrice.toFixed(2)} ₺
+                        </td>
+                        <td className="py-2.5 px-3 text-[11px] text-slate-700 font-medium">
+                          {formatRepricingReason(pr.reasonCode, pr.lockReason)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col-reverse sm:flex-row items-center justify-between gap-2 pb-safe">
+              <div className="text-[11px] text-slate-500">
+                {robotPreviewModal.updatedCount > 0
+                  ? 'Onayladığınızda yalnızca fiyatı değişen ürünler canlı Trendyol / Hepsiburada mağazanıza gönderilir.'
+                  : 'Şu an fiyat güncellemesi gerektiren aktif ürün bulunmuyor.'}
+              </div>
+              <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                <button
+                  type="button"
+                  onClick={() => setRobotPreviewModal(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Kapat
+                </button>
+                {robotPreviewModal.updatedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleApplyPriceRobot}
+                    disabled={loading}
+                    className="min-h-[40px] px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    Onayla ve Pazaryerinde Güncelle ({robotPreviewModal.updatedCount} Ürün)
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

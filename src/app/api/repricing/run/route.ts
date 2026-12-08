@@ -43,7 +43,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 2. Oturum açmış kullanıcı manuel tetiklemesi
+    // 2. Oturum açmış kullanıcı manuel tetiklemesi (dryRun: true -> sadece önizleme, fiyat değiştirmez)
     const auth = await resolveAuthenticatedContext(directory);
     if (!auth) {
       return NextResponse.json(
@@ -52,7 +52,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const result = await runTenantRepricing(auth.tenantId);
+    const body = await req.json().catch(() => ({}));
+    const dryRun = Boolean(body?.dryRun);
+    const result = await runTenantRepricing(auth.tenantId, { dryRun });
     return NextResponse.json(result);
   } catch (err: any) {
     console.error('[api/repricing/run error]', err);

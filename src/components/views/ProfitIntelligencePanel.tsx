@@ -66,11 +66,13 @@ interface ProfitIntelligencePanelProps {
   notify: (msg: string, type?: 'success' | 'error') => void;
 }
 
+const COMMISSION_SYNC_STORAGE_KEY = 'sopyo_last_commission_sync_ms';
+const COMMISSION_SYNC_TTL_MS = 24 * 60 * 60 * 1000;
+
 export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePanelProps) {
   const { runOperation } = useOperation();
   const [marketplace, setMarketplace] = useState<'Trendyol' | 'Hepsiburada'>('Trendyol');
   const [loading, setLoading] = useState(false);
-  const [syncingCommissions, setSyncingCommissions] = useState(false);
   const [filterMode, setFilterMode] = useState<'all' | 'deadzone' | 'below_floor'>('all');
   const [includeWithholdingTax, setIncludeWithholdingTax] = useState<boolean>(true);
   const [summary, setSummary] = useState<{
@@ -84,75 +86,91 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
   const [simTargetPrice, setSimTargetPrice] = useState<string>('');
   const [simResult, setSimResult] = useState<EvaluatedProfitItem | null>(null);
 
-  const handleEvaluate = async (targetMkt = marketplace) => {
-    if (loading) return;
-    setLoading(true);
-    try {
-      const res = await apiPost<any>('/api/profit/evaluate', {
-        marketplace: targetMkt,
-        limit: 300
-      });
-      if (res.ok) {
-        const payload = res.data || {};
-        setSummary(payload.summary || null);
-        setItems(payload.items || []);
-        setIncludeWithholdingTax(payload.includeWithholdingTax !== false);
-        notify(
-          `${targetMkt} kârlılık analizi tamamlandı (${payload.summary?.evaluatedCount ?? 0} aktif ürün).`,
-          'success'
-        );
-      } else {
-        notify(res.message || 'Kârlılık analizi başarısız.', 'error');
-      }
-    } finally {
-      setLoading(false);
-    }
+  const needsCommissionSync = () => {
+    if (typeof window === 'undefined') return false;
+    const raw = window.localStorage.getItem(COMMISSION_SYNC_STORAGE_KEY);
+    const lastMs = raw ? Number(raw) : 0;
+    return !Number.isFinite(lastMs) || Date.now() - lastMs > COMMISSION_SYNC_TTL_MS;
   };
 
-  const handleSyncCommissions = async () => {
-    if (syncingCommissions) return;
+  const handleEvaluate = async (targetMkt = marketplace, forceRefreshCommissions = false) => {
+    if (loading) return;
+    const shouldSyncCommissions = forceRefreshCommissions || needsCommissionSync();
+
     await runOperation(
       {
-        title: 'Canlı Pazaryeri Komisyonları Çekiliyor',
-        description:
-          'Hepsiburada /commissions (50 SKU batch) ve Trendyol hakediş (settlements) kayıtlarından gerçek komisyon oranları öğreniliyor...',
+        title: `${targetMkt} Kârlılık & Barem Taraması Yapılıyor`,
+        description: shouldSyncCommissions
+          ? 'Güncel pazaryeri komisyon oranları çekiliyor, ardından gerçek net kâr ve 199,90 TL / 349,90 TL barem fırsatları hesaplanıyor...'
+          : 'Ürünlerinizin gerçek net kârı, zarar sınırı (taban fiyat) ve kargo barem fırsatları hesaplanıyor...',
         mode: 'blocking'
       },
-      async () => {
-        setSyncingCommissions(true);
+      async ({ setStage }) => {
+        setLoading(true);
         try {
-          const res = await apiPost('/api/profit/sync-commissions', {});
+          if (shouldSyncCommissions) {
+            setStage('1/2 — Güncel Trendyol & Hepsiburada komisyon oranları senkronize ediliyor...');
+            const commRes = await apiPost('/api/profit/sync-commissions', {});
+            if (commRes.ok && typeof window !== 'undefined') {
+              window.localStorage.setItem(COMMISSION_SYNC_STORAGE_KEY, String(Date.now()));
+            }
+          }
+
+          setStage(
+            shouldSyncCommissions
+              ? '2/2 — Net kâr, zarar sınırı ve kargo barem ölü bölge analizi yapılıyor...'
+              : 'Net kâr, zarar sınırı ve kargo barem ölü bölge analizi yapılıyor...'
+          );
+          const res = await apiPost<any>('/api/profit/evaluate', {
+            marketplace: targetMkt,
+            limit: 300
+          });
           if (res.ok) {
-            notify(res.message || 'Komisyonlar güncellendi.', 'success');
-            await handleEvaluate(marketplace);
+            const payload = res.data || {};
+            setSummary(payload.summary || null);
+            setItems(payload.items || []);
+            setIncludeWithholdingTax(payload.includeWithholdingTax !== false);
+            notify(
+              `${targetMkt} kârlılık ve barem taraması tamamlandı (${payload.summary?.evaluatedCount ?? 0} aktif ürün).`,
+              'success'
+            );
           } else {
-            notify(res.message || 'Komisyon senkronizasyonu başarısız.', 'error');
+            notify(res.message || 'Kârlılık analizi başarısız.', 'error');
           }
         } finally {
-          setSyncingCommissions(false);
+          setLoading(false);
         }
       }
     );
   };
 
   const handleRunRuleSimulation = async (productId: string, targetPriceNum: number) => {
-    if (!productId || !Number.isFinite(targetPriceNum) || targetPriceNum <= 0) return;
-    setLoading(true);
-    try {
-      const res = await apiPost<any>('/api/profit/evaluate', {
-        marketplace,
-        productId,
-        targetPrice: targetPriceNum
-      });
-      const payload = res.data || {};
-      if (res.ok && Array.isArray(payload.items) && payload.items[0]) {
-        setSimResult(payload.items[0]);
-      } else {
-        notify(res.message || 'Simülasyon hesaplanamadı.', 'error');
+    if (!productId || !Number.isFinite(targetPriceNum) || targetPriceNum <= 0 || loading) return;
+    await runOperation(
+      {
+        title: 'Kural Revize Simülasyonu Hesaplanıyor',
+        description: `Hedef ${targetPriceNum.toFixed(2)} ₺ için en kârlı yüzde ve ekstra TL formülü hesaplanıyor...`,
+        mode: 'blocking'
+      },
+      async () => {
+        setLoading(true);
+        try {
+          const res = await apiPost<any>('/api/profit/evaluate', {
+            marketplace,
+            productId,
+            targetPrice: targetPriceNum
+          });
+          const payload = res.data || {};
+          if (res.ok && Array.isArray(payload.items) && payload.items[0]) {
+            setSimResult(payload.items[0]);
+          } else {
+            notify(res.message || 'Simülasyon hesaplanamadı.', 'error');
+          }
+        } finally {
+          setLoading(false);
+        }
       }
-    } finally {
-      setLoading(false);
-    }
+    );
   };
 
   const filteredItems = items.filter((it) => {
@@ -162,7 +180,7 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
   });
 
   const sourceBadge = (src: string) => {
-    if (src === 'api') return 'HB API';
+    if (src === 'api') return 'HB Canlı API';
     if (src === 'settlement') return 'TY Hakediş';
     if (src === 'manual') return 'Manuel';
     return 'Varsayılan';
@@ -173,15 +191,17 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 pb-4">
         <div>
           <h3 className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2">
-            <Calculator className="w-5 h-5 text-indigo-600" />
-            Tam Doğruluklu Kârlılık, Taban Fiyat ($P_min$) &amp; Kargo Barem Ölü Bölge Motoru
+            <Calculator className="w-5 h-5 text-indigo-600 shrink-0" />
+            Gerçek Kârlılık, Taban Fiyat (Zarar Sınırı) &amp; Kargo Barem Motoru
           </h3>
           <p className="text-xs text-slate-600 mt-1">
-            Asimetrik KDV (`%10/%20`), parçalı kargo baremi, hizmet bedeli ve{' '}
+            Ürün/gider KDV farkı (%10 / %20), parçalı kargo baremi, platform hizmet bedeli ve{' '}
             <strong>
-              %1 E-Ticaret Stopajı ({includeWithholdingTax ? 'Aktif — Ayarlardan Kapatılabilir' : 'Kapalı'})
+              %1 E-Ticaret Stopajı (
+              {includeWithholdingTax ? 'Aktif — Ayarlardan Kapatılabilir' : 'Kapalı'})
             </strong>{' '}
-            dahil gerçek net kâr ve <strong>199,90 TL / 349,90 TL</strong> barem fırsatlarını hesaplar.
+            dahil gerçek net kârı ve <strong>199,90 TL / 349,90 TL</strong> barem fırsatlarını
+            hesaplar. <em>(Salt-okunur analizdir; ürün fiyatlarını değiştirmez.)</em>
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -207,23 +227,9 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
 
           <button
             type="button"
-            disabled={syncingCommissions}
-            onClick={handleSyncCommissions}
-            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            {syncingCommissions ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Percent className="w-3.5 h-3.5" />
-            )}
-            Canlı Komisyonları Çek
-          </button>
-
-          <button
-            type="button"
             disabled={loading}
-            onClick={() => handleEvaluate(marketplace)}
-            className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+            onClick={() => handleEvaluate(marketplace, false)}
+            className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
           >
             {loading ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -231,6 +237,17 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
               <RefreshCw className="w-3.5 h-3.5" />
             )}
             Kârlılık &amp; Barem Taraması Yap
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => handleEvaluate(marketplace, true)}
+            title="Trendyol ve Hepsiburada komisyon oranlarını yeniden çekip taramayı tazeler"
+            className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <Percent className="w-3.5 h-3.5 text-emerald-600" />
+            <span className="hidden sm:inline">Komisyonları Yenile</span>
           </button>
         </div>
       </div>
@@ -260,7 +277,7 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
             <div className="rounded-xl border border-rose-200 bg-rose-50 p-3.5">
               <div className="text-[11px] font-bold text-rose-700 uppercase flex items-center gap-1">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                Taban Fiyat Altında
+                Zarar Sınırı Altında
               </div>
               <div className="text-xl font-black text-rose-800 mt-1">
                 {summary.belowFloorCount} Ürün
@@ -276,7 +293,7 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
                 {includeWithholdingTax ? 'Açık' : 'Kapalı'}
               </div>
               <div className="text-[11px] text-emerald-800">
-                Genel Firma Ayarları&apos;ndan değiştirilebilir
+                Genel Ayarlar&apos;dan değiştirilebilir
               </div>
             </div>
           </div>
@@ -301,7 +318,7 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
                     : 'text-amber-800'
                 }`}
               >
-                Ölü Bölge Fırsatı ({summary.deadZoneCount})
+                Barem Fırsatı ({summary.deadZoneCount})
               </button>
               <button
                 type="button"
@@ -312,7 +329,7 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
                     : 'text-rose-700'
                 }`}
               >
-                Taban Altı Riskli ({summary.belowFloorCount})
+                Zarar Sınırı Altı ({summary.belowFloorCount})
               </button>
             </div>
           </div>
@@ -322,13 +339,13 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
               <thead className="bg-slate-50 border-b border-slate-200 sticky top-0 text-slate-600">
                 <tr>
                   <th className="py-2.5 px-3 font-bold">Ürün / Stok Kodu</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Alış</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Satış</th>
+                  <th className="py-2.5 px-3 font-bold text-right">XML Alış</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Mevcut Satış</th>
                   <th className="py-2.5 px-3 font-bold text-right">Komisyon</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Net Kâr</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Taban Fiyat</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Gerçek Net Kâr</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Zarar Sınırı (Taban)</th>
                   <th className="py-2.5 px-3 font-bold">Barem / Durum</th>
-                  <th className="py-2.5 px-3 font-bold text-right">Simüle Et</th>
+                  <th className="py-2.5 px-3 font-bold text-right">Kural Öner</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -378,11 +395,12 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
                         {it.deadZone.inDeadZone ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[11px]">
                             <TrendingUp className="w-3 h-3" />
-                            {it.deadZone.snapPrice?.toFixed(2)} ₺ → +{it.deadZone.profitGainTl.toFixed(2)} ₺
+                            {it.deadZone.snapPrice?.toFixed(2)} ₺ → +
+                            {it.deadZone.profitGainTl.toFixed(2)} ₺
                           </span>
                         ) : isBelow ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-bold text-[11px]">
-                            Taban Altında
+                            Zarar Sınırı Altında
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-semibold text-[11px]">
@@ -402,7 +420,7 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
                           }}
                           className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[11px] cursor-pointer"
                         >
-                          (p, k) Öner
+                          Simüle Et
                         </button>
                       </td>
                     </tr>
@@ -424,11 +442,11 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-extrabold text-indigo-900">
-                    Kural Revize Simülatörü (p, k, .90) — {simResult.title}
+                    XML Kural Revize Simülatörü — {simResult.title}
                   </div>
                   <div className="text-[11px] text-slate-600">
                     Mevcut Kural: +%{simResult.ruleRevision.currentRulePercent} +{' '}
-                    {simResult.ruleRevision.currentRuleExtraTl} ₺ | Taban Fiyat:{' '}
+                    {simResult.ruleRevision.currentRuleExtraTl} ₺ | Zarar Sınırı (Taban Fiyat):{' '}
                     <strong>{simResult.ruleRevision.floorPrice.toFixed(2)} ₺</strong>
                   </div>
                 </div>
@@ -455,7 +473,9 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                 <div className="bg-white rounded-lg border border-slate-200 p-3">
-                  <div className="font-bold text-slate-500">Seçenek A: Sadece Yüzdeyi (p) Değiştir</div>
+                  <div className="font-bold text-slate-500">
+                    Seçenek A: Sadece Kâr Yüzdesini Değiştir
+                  </div>
                   <div className="text-base font-black text-indigo-700 mt-1">
                     %{simResult.ruleRevision.suggestedPercentOnly}{' '}
                     <span className="text-xs font-semibold text-slate-500">
@@ -465,7 +485,9 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
                   </div>
                 </div>
                 <div className="bg-white rounded-lg border border-slate-200 p-3">
-                  <div className="font-bold text-slate-500">Seçenek B: Sadece Ekstra TL (k) Değiştir</div>
+                  <div className="font-bold text-slate-500">
+                    Seçenek B: Sadece Ekstra TL Tutarını Değiştir
+                  </div>
                   <div className="text-base font-black text-indigo-700 mt-1">
                     {simResult.ruleRevision.suggestedExtraTlOnly} ₺{' '}
                     <span className="text-xs font-semibold text-slate-500">
@@ -475,7 +497,9 @@ export default function ProfitIntelligencePanel({ notify }: ProfitIntelligencePa
                   </div>
                 </div>
                 <div className="bg-white rounded-lg border border-amber-200 p-3">
-                  <div className="font-bold text-amber-800">Seçenek C: Barem Psikolojik Fiyatı</div>
+                  <div className="font-bold text-amber-800">
+                    Seçenek C: Kargo Barem Psikolojik Fiyatı
+                  </div>
                   <div className="text-base font-black text-amber-900 mt-1">
                     {simResult.ruleRevision.baremSnapPrice
                       ? `${simResult.ruleRevision.baremSnapPrice.toFixed(2)} ₺ (+${simResult.ruleRevision.baremProfitGainTl.toFixed(2)} ₺)`

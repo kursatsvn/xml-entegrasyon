@@ -18,8 +18,28 @@ import { decideOptimalPrice } from '@/lib/repricing-engine';
 import { getFreshSharedMarketIntelMap } from '@/lib/storefront-intel';
 import { Product } from '@/types/sopyo';
 
+export interface RepricingPreviewItem {
+  robotItemId: string;
+  productId: string;
+  stockCode: string;
+  title: string;
+  marketplace: 'trendyol' | 'hepsiburada';
+  oldPrice: number;
+  newPrice: number;
+  buyboxPrice: number;
+  secondSellerPrice: number | null;
+  oldRank: number;
+  newRank: number;
+  floorPrice: number;
+  expectedNetProfitTl: number | null;
+  shouldUpdate: boolean;
+  reasonCode: string;
+  lockReason: string;
+}
+
 export interface RepricingRunSummary {
   ok: boolean;
+  dryRun: boolean;
   tenantId: string;
   checkedCount: number;
   updatedCount: number;
@@ -27,15 +47,21 @@ export interface RepricingRunSummary {
   baremSnappedCount: number;
   floorProtectedCount: number;
   eventsLogged: number;
+  previews: RepricingPreviewItem[];
   message: string;
 }
 
-export async function runTenantRepricing(tenantId: string): Promise<RepricingRunSummary> {
+export async function runTenantRepricing(
+  tenantId: string,
+  options?: { dryRun?: boolean }
+): Promise<RepricingRunSummary> {
+  const dryRun = Boolean(options?.dryRun);
   const db = await readTenantDbAsync(tenantId);
   const tenant = db.tenants.find((t) => t.id === tenantId) || db.tenants[0];
   if (!tenant || !tenant.isActive) {
     return {
       ok: true,
+      dryRun,
       tenantId,
       checkedCount: 0,
       updatedCount: 0,
@@ -43,6 +69,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
       baremSnappedCount: 0,
       floorProtectedCount: 0,
       eventsLogged: 0,
+      previews: [],
       message: 'Mağaza aktif değil; repricing atlandı.'
     };
   }
@@ -51,6 +78,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
   if (activeRobotItems.length === 0) {
     return {
       ok: true,
+      dryRun,
       tenantId,
       checkedCount: 0,
       updatedCount: 0,
@@ -58,6 +86,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
       baremSnappedCount: 0,
       floorProtectedCount: 0,
       eventsLogged: 0,
+      previews: [],
       message: 'Aktif rekabet robotu kuralı bulunamadı.'
     };
   }
@@ -126,6 +155,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
   const changedHbProducts: Product[] = [];
   const changedProductIds = new Set<string>();
   const eventsToInsert: any[] = [];
+  const previews: RepricingPreviewItem[] = [];
 
   let updatedCount = 0;
   let upRepricedCount = 0;
@@ -276,6 +306,25 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
 
     if (decision.reasonCode === 'floor_reached') floorProtectedCount += 1;
 
+    previews.push({
+      robotItemId: item.id,
+      productId: prod.id,
+      stockCode: prod.stockCode,
+      title: prod.title,
+      marketplace: item.marketplace,
+      oldPrice,
+      newPrice: decision.targetPrice,
+      buyboxPrice: effectiveCompetitorPrice,
+      secondSellerPrice,
+      oldRank,
+      newRank: buyboxRank,
+      floorPrice: decision.effectiveFloorPrice,
+      expectedNetProfitTl: decision.expectedNetProfitTl,
+      shouldUpdate: decision.shouldUpdate,
+      reasonCode: decision.reasonCode,
+      lockReason: decision.lockReason
+    });
+
     if (decision.shouldUpdate) {
       updatedCount += 1;
       if (
@@ -350,6 +399,23 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
     }
   }
 
+  // dryRun modunda hiçbir pazaryerine veya veritabanına yazmadan önizleme listesini dön
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      tenantId,
+      checkedCount: activeRobotItems.length,
+      updatedCount,
+      upRepricedCount,
+      baremSnappedCount,
+      floorProtectedCount,
+      eventsLogged: 0,
+      previews,
+      message: `Önizleme hazır: ${activeRobotItems.length} aktif ürün incelendi, ${updatedCount} üründe fiyat değişikliği öneriliyor (henüz pazaryerine gönderilmedi).`
+    };
+  }
+
   // 2. Değişen Fiyatları Tek Toplu Pakette Pazaryerlerine Gönder
   await Promise.all([
     tyAcc && changedTyProducts.length > 0
@@ -380,6 +446,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
 
   return {
     ok: true,
+    dryRun: false,
     tenantId,
     checkedCount: activeRobotItems.length,
     updatedCount,
@@ -387,6 +454,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
     baremSnappedCount,
     floorProtectedCount,
     eventsLogged: eventsToInsert.length,
+    previews,
     message: `Rekabet Robotu tamamlandı: ${activeRobotItems.length} kural tarandı, ${updatedCount} fiyat güncellendi (${upRepricedCount} yukarı kâr artışı, ${baremSnappedCount} barem 199,90/349,90 avantajı, ${floorProtectedCount} taban fiyat koruması).`
   };
 }
