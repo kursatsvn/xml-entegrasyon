@@ -1,6 +1,6 @@
 # FAZ 14 — Kategori Çok Satanlar Fiyat Bandı (`P25/P50/P75`) ve Tekil Barkodlu XML Satıcıları İçin "XML Fırsat Radarı" Planı
 
-> **Durum:** Planlandı *(Uygulama Sırası: Faz 10A $\rightarrow$ Faz 10B $\rightarrow$ Faz 11 $\rightarrow$ Faz 12 $\rightarrow$ Faz 13 $\rightarrow$ **Faz 14**)*  
+> **Durum:** **Tamamlandı (08.12.2026)** *(Migration `0014_pgvector_opportunity_radar` canlı Supabase'e uygulandı; `opportunity-radar.ts`, `/api/opportunities` ve `OpportunityRadarPanel.tsx` tamamlandı).*
 > **Tahmini Geliştirme Süresi:** 6 – 7 İş Günü  
 > **Ek API / Altyapı Maliyeti:** `~0 – 2 USD / ay` *(Görsel `dHash` tamamen ücretsizdir; `text-embedding-3-small` `halfvec(512)` mevcut Supabase `500 MB` kotası içinde yalnızca `< 15 MB` yer kaplar, paket kısıtlaması yoktur)*  
 > **Ana Referans Rapor:** [REKABET_ROBOTU_VE_FIYAT_ZEKASI_ARASTIRMA_RAPORU.md](./REKABET_ROBOTU_VE_FIYAT_ZEKASI_ARASTIRMA_RAPORU.md)  
