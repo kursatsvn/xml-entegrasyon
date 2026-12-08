@@ -101,6 +101,8 @@ export interface TenantGeneralSettings {
   profitDefaultMinProfitPct?: number;
   profitDefaultCommissionPct?: number;
   profitIsSameDayShipping?: boolean;
+  // 10. Rekabet Robotu Otomatik Çalışma (Faz 16 — Varsayılan KAPALI)
+  autoRepricingEnabled?: boolean;
 }
 
 export interface Tenant {
@@ -421,6 +423,28 @@ export interface PriceRobotItem {
   lastPushedPayloadHash?: string | null;
   lastPriceChangedAt?: string | null;
   brandAuthorizedConfirmed?: boolean;
+  // Faz 16 Sopyo eşitliği alanları
+  stepType?: 'tl' | 'percent';
+  stopUndercutBelowStock?: number;
+  lastErrorMessage?: string | null;
+}
+
+export interface PriceChangeEventItem {
+  id: string;
+  robotItemId: string;
+  productId: string;
+  marketplace: MarketplaceType;
+  oldPrice: number;
+  newPrice: number;
+  buyboxPrice: number | null;
+  secondSellerPrice: number | null;
+  oldRank: number | null;
+  newRank: number | null;
+  expectedNetProfitTl: number | null;
+  reasonCode: string;
+  status: 'applied' | 'skipped' | 'failed';
+  errorMessage?: string | null;
+  createdAt: string;
 }
 
 export interface OrderLineItem {

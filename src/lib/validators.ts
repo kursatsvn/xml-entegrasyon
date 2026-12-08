@@ -332,6 +332,14 @@ const RunPriceRobotSchema = z.object({
   action: z.literal('run_price_robot')
 });
 
+const RobotStrategyModeSchema = z.enum([
+  'win_buybox',
+  'match_buybox',
+  'stay_above',
+  'profit_guard_only',
+  'category_band'
+]);
+
 const AddPriceRobotItemSchema = z.object({
   action: z.literal('add_price_robot_item'),
   productId: z.string().trim().min(1, 'Ürün kimliği zorunludur.').max(160),
@@ -339,7 +347,35 @@ const AddPriceRobotItemSchema = z.object({
   marketplaceSkuOrUrl: z.string().trim().max(500).optional(),
   minFloorPrice: z.coerce.number().min(0).max(1e9).optional(),
   maxCeilingPrice: z.coerce.number().min(0).max(1e9).optional(),
-  stepAmount: z.coerce.number().min(0.01).max(100000).optional()
+  stepAmount: z.coerce.number().min(0.01).max(100000).optional(),
+  stepType: z.enum(['tl', 'percent']).optional().default('tl'),
+  stopUndercutBelowStock: z.coerce.number().int().min(0).max(100000).optional().default(0),
+  excludedStores: z.array(z.string().trim().min(1).max(120)).max(50).optional().default([]),
+  strategyMode: RobotStrategyModeSchema.optional().default('win_buybox'),
+  enableUpRepricing: z.boolean().optional().default(true),
+  respectBaremDeadzone: z.boolean().optional().default(true),
+  autoFloorFromCost: z.boolean().optional().default(true)
+});
+
+const UpdatePriceRobotItemSchema = z.object({
+  action: z.literal('update_price_robot_item'),
+  robotItemId: z.string().trim().min(1, 'Robot kural kimliği zorunludur.').max(160),
+  minFloorPrice: z.coerce.number().min(0).max(1e9).optional(),
+  maxCeilingPrice: z.coerce.number().min(0).max(1e9).optional(),
+  stepAmount: z.coerce.number().min(0.01).max(100000).optional(),
+  stepType: z.enum(['tl', 'percent']).optional(),
+  stopUndercutBelowStock: z.coerce.number().int().min(0).max(100000).optional(),
+  excludedStores: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+  strategyMode: RobotStrategyModeSchema.optional(),
+  enableUpRepricing: z.boolean().optional(),
+  respectBaremDeadzone: z.boolean().optional(),
+  autoFloorFromCost: z.boolean().optional(),
+  isActive: z.boolean().optional()
+});
+
+const DeletePriceRobotItemSchema = z.object({
+  action: z.literal('delete_price_robot_item'),
+  robotItemId: z.string().trim().min(1, 'Robot kural kimliği zorunludur.').max(160)
 });
 
 const FetchLiveTrendyolSchema = z.object({
@@ -503,6 +539,8 @@ export const StateActionSchema = z.discriminatedUnion('action', [
   UpdateTenantSettingsSchema,
   RunPriceRobotSchema,
   AddPriceRobotItemSchema,
+  UpdatePriceRobotItemSchema,
+  DeletePriceRobotItemSchema,
   FetchLiveTrendyolSchema,
   ArchiveLiveTrendyolSchema,
   DeleteLiveTrendyolSchema,

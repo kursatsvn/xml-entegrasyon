@@ -46,6 +46,8 @@ export interface RepricingRunSummary {
   upRepricedCount: number;
   baremSnappedCount: number;
   floorProtectedCount: number;
+  lowStockProtectedCount: number;
+  errorItemCount: number;
   eventsLogged: number;
   previews: RepricingPreviewItem[];
   message: string;
@@ -68,6 +70,8 @@ export async function runTenantRepricing(
       upRepricedCount: 0,
       baremSnappedCount: 0,
       floorProtectedCount: 0,
+      lowStockProtectedCount: 0,
+      errorItemCount: 0,
       eventsLogged: 0,
       previews: [],
       message: 'Mağaza aktif değil; repricing atlandı.'
@@ -85,6 +89,8 @@ export async function runTenantRepricing(
       upRepricedCount: 0,
       baremSnappedCount: 0,
       floorProtectedCount: 0,
+      lowStockProtectedCount: 0,
+      errorItemCount: 0,
       eventsLogged: 0,
       previews: [],
       message: 'Aktif rekabet robotu kuralı bulunamadı.'
@@ -161,11 +167,27 @@ export async function runTenantRepricing(
   let upRepricedCount = 0;
   let baremSnappedCount = 0;
   let floorProtectedCount = 0;
+  let lowStockProtectedCount = 0;
+  let errorItemCount = 0;
   const nowIso = new Date().toISOString();
 
   for (const item of activeRobotItems) {
     const prod = productById.get(item.productId);
-    if (!prod) continue;
+    if (!prod || prod.status === 'passive') {
+      item.lastErrorMessage = !prod
+        ? 'Ürün katalogda bulunamadı (silinmiş olabilir).'
+        : 'Ürün katalogda pasif durumda olduğu için robot çalışamıyor.';
+      item.lastCheckedAt = nowIso;
+      errorItemCount += 1;
+      continue;
+    }
+
+    if (Number(prod.netAvailableStock || 0) <= 0) {
+      item.lastErrorMessage = 'Ürün stoğu tükendi (Net stok: 0).';
+      item.lastCheckedAt = nowIso;
+      errorItemCount += 1;
+      continue;
+    }
 
     const oldRank = item.buyboxRank;
     const oldPrice =
@@ -181,17 +203,26 @@ export async function runTenantRepricing(
     let competitorRating: number | null = item.competitorRating ?? null;
     let competitorDispatchDays: number | null = item.competitorDispatchDays ?? null;
     let barcodeOrSku = item.marketplaceSkuOrUrl;
+    let itemErrorMessage: string | null = null;
 
     if (item.marketplace === 'trendyol') {
       const bc = (item.marketplaceSkuOrUrl || prod.barcode || prod.variants[0]?.barcode || '').trim();
       barcodeOrSku = bc;
-      const live = tyMap.get(bc);
-      if (live) {
-        buyboxRank = live.buyboxOrder;
-        buyboxPrice = live.buyboxPrice;
-        hasMultipleSellers = live.hasMultipleSeller;
-        secondSellerPrice = live.secondBuyboxPrice;
-        thirdSellerPrice = live.thirdBuyboxPrice;
+      if (!tyAcc) {
+        itemErrorMessage = 'Aktif Trendyol mağaza API bağlantısı bulunamadı.';
+      } else if (!bc) {
+        itemErrorMessage = 'Trendyol barkod eşleşmesi eksik.';
+      } else {
+        const live = tyMap.get(bc);
+        if (live) {
+          buyboxRank = live.buyboxOrder;
+          buyboxPrice = live.buyboxPrice;
+          hasMultipleSellers = live.hasMultipleSeller;
+          secondSellerPrice = live.secondBuyboxPrice;
+          thirdSellerPrice = live.thirdBuyboxPrice;
+        } else {
+          itemErrorMessage = 'Trendyol tarafında aktif Buybox ilanı bulunamadı.';
+        }
       }
     } else {
       const sku = (
@@ -200,25 +231,38 @@ export async function runTenantRepricing(
         ''
       ).trim();
       barcodeOrSku = sku;
-      const live = hbMap.get(sku);
-      if (live) {
-        // Hariç tutulan mağazaları filtrele
-        const excludedSet = new Set(
-          (item.excludedStores || []).map((s) => s.trim().toLocaleLowerCase('tr-TR'))
-        );
-        const validOffers = live.offers.filter(
-          (o) => !o.merchantName || !excludedSet.has(o.merchantName.toLocaleLowerCase('tr-TR'))
-        );
-        const top = validOffers[0];
-        buyboxRank = live.rank;
-        buyboxPrice = top ? top.price : live.winningPrice;
-        hasMultipleSellers = live.hasMultipleSellers;
-        secondSellerPrice = live.secondSellerPrice;
-        thirdSellerPrice = live.thirdSellerPrice;
-        competitorRating = live.competitorRating ?? null;
-        competitorDispatchDays = live.competitorDispatchDays ?? null;
-        if (live.merchantName) item.competitorStore = live.merchantName;
+      if (!hbAcc) {
+        itemErrorMessage = 'Aktif Hepsiburada mağaza API bağlantısı bulunamadı.';
+      } else if (!sku) {
+        itemErrorMessage = 'Hepsiburada SKU eşleşmesi eksik.';
+      } else {
+        const live = hbMap.get(sku);
+        if (live) {
+          // Hariç tutulan mağazaları filtrele
+          const excludedSet = new Set(
+            (item.excludedStores || []).map((s) => s.trim().toLocaleLowerCase('tr-TR'))
+          );
+          const validOffers = live.offers.filter(
+            (o) => !o.merchantName || !excludedSet.has(o.merchantName.toLocaleLowerCase('tr-TR'))
+          );
+          const top = validOffers[0];
+          buyboxRank = live.rank;
+          buyboxPrice = top ? top.price : live.winningPrice;
+          hasMultipleSellers = live.hasMultipleSellers;
+          secondSellerPrice = live.secondSellerPrice;
+          thirdSellerPrice = live.thirdSellerPrice;
+          competitorRating = live.competitorRating ?? null;
+          competitorDispatchDays = live.competitorDispatchDays ?? null;
+          if (live.merchantName) item.competitorStore = live.merchantName;
+        } else {
+          itemErrorMessage = 'Hepsiburada tarafında aktif Buybox ilanı bulunamadı.';
+        }
       }
+    }
+
+    item.lastErrorMessage = itemErrorMessage;
+    if (itemErrorMessage) {
+      errorItemCount += 1;
     }
 
     // Faz 11 maliyet tabanını hesapla
@@ -268,6 +312,8 @@ export async function runTenantRepricing(
       autoFloorFromCost: item.autoFloorFromCost !== false,
       maxCeilingPrice: item.maxCeilingPrice,
       stepAmount: item.stepAmount,
+      stepType: item.stepType === 'percent' ? 'percent' : 'tl',
+      stopUndercutBelowStock: Number(item.stopUndercutBelowStock || 0),
       strategyMode: item.strategyMode || 'win_buybox',
       enableUpRepricing: item.enableUpRepricing !== false,
       respectBaremDeadzone: item.respectBaremDeadzone !== false,
@@ -305,6 +351,7 @@ export async function runTenantRepricing(
     item.lastCheckedAt = nowIso;
 
     if (decision.reasonCode === 'floor_reached') floorProtectedCount += 1;
+    if (decision.reasonCode === 'low_stock_guard') lowStockProtectedCount += 1;
 
     previews.push({
       robotItemId: item.id,
@@ -410,6 +457,8 @@ export async function runTenantRepricing(
       upRepricedCount,
       baremSnappedCount,
       floorProtectedCount,
+      lowStockProtectedCount,
+      errorItemCount,
       eventsLogged: 0,
       previews,
       message: `Önizleme hazır: ${activeRobotItems.length} aktif ürün incelendi, ${updatedCount} üründe fiyat değişikliği öneriliyor (henüz pazaryerine gönderilmedi).`
@@ -453,6 +502,8 @@ export async function runTenantRepricing(
     upRepricedCount,
     baremSnappedCount,
     floorProtectedCount,
+    lowStockProtectedCount,
+    errorItemCount,
     eventsLogged: eventsToInsert.length,
     previews,
     message: `Rekabet Robotu tamamlandı: ${activeRobotItems.length} kural tarandı, ${updatedCount} fiyat güncellendi (${upRepricedCount} yukarı kâr artışı, ${baremSnappedCount} barem 199,90/349,90 avantajı, ${floorProtectedCount} taban fiyat koruması).`

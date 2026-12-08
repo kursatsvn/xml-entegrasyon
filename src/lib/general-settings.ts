@@ -122,7 +122,10 @@ export function createDefaultGeneralSettings(
     profitDefaultMinProfitTl: 25,
     profitDefaultMinProfitPct: 10,
     profitDefaultCommissionPct: 21,
-    profitIsSameDayShipping: false
+    profitIsSameDayShipping: false,
+
+    // 10. Rekabet Robotu Otomatik Çalışma (Faz 16 — Varsayılan KAPALI)
+    autoRepricingEnabled: false
   };
 }
 

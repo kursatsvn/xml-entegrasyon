@@ -963,6 +963,7 @@ function SopyoDashboardShell({
               products={data.products}
               priceRobotItems={data.priceRobotItems}
               xmlSources={data.xmlSources}
+              tenant={data.tenant}
               onRefresh={fetchState}
               notify={notify}
             />

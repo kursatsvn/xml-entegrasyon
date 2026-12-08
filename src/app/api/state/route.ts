@@ -1777,7 +1777,53 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: false, message: 'Ürün bulunamadı' }, { status: 404 });
       }
       const mkt = (body.marketplace || 'trendyol') as 'trendyol' | 'hepsiburada';
-      const currentPrice = mkt === 'trendyol' ? prod.trendyolSalePrice : prod.hepsiburadaSalePrice;
+      const existing = db.priceRobotItems.find(
+        (r) => r.tenantId === tenantId && r.productId === prod.id && r.marketplace === mkt
+      );
+      if (existing) {
+        return NextResponse.json(
+          {
+            ok: false,
+            message: `Bu ürün zaten ${mkt === 'trendyol' ? 'Trendyol' : 'Hepsiburada'} rekabet robotunda kayıtlı. Satırdaki "İncele" butonundan kurallarını düzenleyebilirsiniz.`
+          },
+          { status: 409 }
+        );
+      }
+
+      const currentPrice = Number(
+        (mkt === 'trendyol'
+          ? prod.trendyolSalePrice || prod.salePrice
+          : prod.hepsiburadaSalePrice || prod.salePrice) || 0
+      );
+      const resolvedMarketplaceKey =
+        (body.marketplaceSkuOrUrl || '').trim() ||
+        (mkt === 'trendyol'
+          ? (prod.barcode || prod.variants[0]?.barcode || prod.stockCode || '').trim()
+          : (
+              prod.variants.find((v) => v.hepsiburadaSku)?.hepsiburadaSku ||
+              prod.barcode ||
+              prod.stockCode ||
+              ''
+            ).trim());
+
+      const cleanedExcluded = Array.isArray(body.excludedStores)
+        ? Array.from(
+            new Set(
+              body.excludedStores
+                .map((s: unknown) => String(s || '').trim())
+                .filter((s: string) => s.length > 0)
+            )
+          )
+        : [];
+
+      const floorPrice = Number(
+        body.minFloorPrice != null ? body.minFloorPrice : (currentPrice * 0.85).toFixed(2)
+      );
+      const ceilingPrice = Number(
+        body.maxCeilingPrice != null
+          ? Math.max(floorPrice, Number(body.maxCeilingPrice))
+          : Math.max(floorPrice, Number((currentPrice * 1.25).toFixed(2)))
+      );
 
       db.priceRobotItems.unshift({
         id: `pr-${Date.now()}`,
@@ -1786,20 +1832,124 @@ export async function POST(req: NextRequest) {
         stockCode: prod.stockCode,
         productTitle: prod.title,
         marketplace: mkt,
-        marketplaceSkuOrUrl: body.marketplaceSkuOrUrl || prod.stockCode,
+        marketplaceSkuOrUrl: resolvedMarketplaceKey,
         currentPrice,
-        buyboxPrice: Number((currentPrice - 5).toFixed(2)),
-        minFloorPrice: Number(body.minFloorPrice || ( currentPrice * 0.85 ).toFixed(2)),
-        maxCeilingPrice: Number(body.maxCeilingPrice || ( currentPrice * 1.2 ).toFixed(2)),
+        buyboxPrice: currentPrice,
+        minFloorPrice: floorPrice,
+        maxCeilingPrice: ceilingPrice,
         stepAmount: Number(body.stepAmount || 1),
-        buyboxRank: 2,
-        competitorStore: 'Rakip Mağaza',
-        excludedStores: [],
+        stepType: body.stepType === 'percent' ? 'percent' : 'tl',
+        stopUndercutBelowStock: Math.max(0, Math.floor(Number(body.stopUndercutBelowStock || 0))),
+        lastErrorMessage: null,
+        buyboxRank: 1,
+        competitorStore: '',
+        excludedStores: cleanedExcluded,
         isActive: true,
+        strategyMode: body.strategyMode || 'win_buybox',
+        enableUpRepricing: body.enableUpRepricing !== false,
+        respectBaremDeadzone: body.respectBaremDeadzone !== false,
+        autoFloorFromCost: body.autoFloorFromCost !== false,
+        hasMultipleSellers: false,
+        secondSellerPrice: null,
+        thirdSellerPrice: null,
+        lockReason: 'none',
         lastCheckedAt: new Date().toISOString()
       });
       await writeDbAsync(db, { skipProducts: true });
-      return NextResponse.json({ ok: true, message: 'Ürün Fiyat Rekabet Robotuna eklendi.' });
+      return NextResponse.json({
+        ok: true,
+        message: 'Ürün Fiyat Rekabet Robotuna eklendi. Canlı Buybox verisi için "Önizle & Çalıştır" kullanabilirsiniz.'
+      });
+    }
+
+    if (action === 'update_price_robot_item') {
+      const targetId = String(body.robotItemId || '').trim();
+      const idx = db.priceRobotItems.findIndex(
+        (r) => r.id === targetId && r.tenantId === tenantId
+      );
+      if (idx < 0) {
+        return NextResponse.json(
+          { ok: false, message: 'Güncellenecek rekabet robotu kuralı bulunamadı.' },
+          { status: 404 }
+        );
+      }
+
+      const current = db.priceRobotItems[idx];
+      const nextFloor =
+        body.minFloorPrice !== undefined ? Number(body.minFloorPrice) : current.minFloorPrice;
+      const nextCeilingRaw =
+        body.maxCeilingPrice !== undefined
+          ? Number(body.maxCeilingPrice)
+          : current.maxCeilingPrice;
+      const nextCeiling = Math.max(nextFloor, nextCeilingRaw);
+
+      const nextExcluded =
+        body.excludedStores !== undefined && Array.isArray(body.excludedStores)
+          ? Array.from(
+              new Set(
+                body.excludedStores
+                  .map((s: unknown) => String(s || '').trim())
+                  .filter((s: string) => s.length > 0)
+              )
+            )
+          : current.excludedStores;
+
+      db.priceRobotItems[idx] = {
+        ...current,
+        minFloorPrice: Number(nextFloor.toFixed(2)),
+        maxCeilingPrice: Number(nextCeiling.toFixed(2)),
+        stepAmount:
+          body.stepAmount !== undefined ? Number(body.stepAmount) : current.stepAmount,
+        stepType:
+          body.stepType === 'percent' || body.stepType === 'tl'
+            ? body.stepType
+            : current.stepType || 'tl',
+        stopUndercutBelowStock:
+          body.stopUndercutBelowStock !== undefined
+            ? Math.max(0, Math.floor(Number(body.stopUndercutBelowStock)))
+            : current.stopUndercutBelowStock ?? 0,
+        excludedStores: nextExcluded,
+        strategyMode: body.strategyMode || current.strategyMode || 'win_buybox',
+        enableUpRepricing:
+          body.enableUpRepricing !== undefined
+            ? Boolean(body.enableUpRepricing)
+            : current.enableUpRepricing !== false,
+        respectBaremDeadzone:
+          body.respectBaremDeadzone !== undefined
+            ? Boolean(body.respectBaremDeadzone)
+            : current.respectBaremDeadzone !== false,
+        autoFloorFromCost:
+          body.autoFloorFromCost !== undefined
+            ? Boolean(body.autoFloorFromCost)
+            : current.autoFloorFromCost !== false,
+        isActive: body.isActive !== undefined ? Boolean(body.isActive) : current.isActive
+      };
+
+      await writeDbAsync(db, { skipProducts: true });
+      return NextResponse.json({
+        ok: true,
+        message: 'Rekabet robotu ürün kuralları başarıyla güncellendi.',
+        item: db.priceRobotItems[idx]
+      });
+    }
+
+    if (action === 'delete_price_robot_item') {
+      const targetId = String(body.robotItemId || '').trim();
+      const before = db.priceRobotItems.length;
+      db.priceRobotItems = db.priceRobotItems.filter(
+        (r) => !(r.id === targetId && r.tenantId === tenantId)
+      );
+      if (db.priceRobotItems.length === before) {
+        return NextResponse.json(
+          { ok: false, message: 'Silinecek rekabet robotu kuralı bulunamadı.' },
+          { status: 404 }
+        );
+      }
+      await writeDbAsync(db, { skipProducts: true });
+      return NextResponse.json({
+        ok: true,
+        message: 'Ürün rekabet robotundan kaldırıldı.'
+      });
     }
 
     // 18. Canlı Trendyol Ürünlerini Listele (Yalnızca Aktif Kiracının Kendi API Anahtarı ile)

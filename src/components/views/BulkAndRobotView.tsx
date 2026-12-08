@@ -1,20 +1,22 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import Image from 'next/image';
-import { PriceRobotItem, Product, SyncBatch, XmlSource } from '@/types/sopyo';
+import { PriceRobotItem, Product, SyncBatch, Tenant, XmlSource } from '@/types/sopyo';
 import { apiPost } from '@/lib/api-client';
 import { formatTrDateTime } from '@/lib/date-format';
 import { useOperation } from '@/components/ui/OperationFeedbackContext';
 import HepsiburadaLivePanel from '@/components/views/HepsiburadaLivePanel';
 import ProfitIntelligencePanel from '@/components/views/ProfitIntelligencePanel';
 import OpportunityRadarPanel from '@/components/views/OpportunityRadarPanel';
+import RobotItemDetailModal from '@/components/views/RobotItemDetailModal';
 import {
   Send,
   RefreshCw,
   GitCompare,
   Bot,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Plus,
   Play,
@@ -22,7 +24,10 @@ import {
   Trash2,
   CloudDownload,
   Loader2,
-  X
+  X,
+  Search,
+  SlidersHorizontal,
+  Clock
 } from 'lucide-react';
 
 interface LiveTrendyolItem {
@@ -51,6 +56,7 @@ interface BulkAndRobotViewProps {
   products: Product[];
   priceRobotItems: PriceRobotItem[];
   xmlSources?: XmlSource[];
+  tenant?: Tenant;
   onRefresh: () => Promise<void>;
   notify: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -61,6 +67,7 @@ export default function BulkAndRobotView({
   products,
   priceRobotItems,
   xmlSources = [],
+  tenant,
   onRefresh,
   notify
 }: BulkAndRobotViewProps) {
@@ -103,6 +110,17 @@ export default function BulkAndRobotView({
   const [newRobotMinPrice, setNewRobotMinPrice] = useState<number>(350);
   const [newRobotMaxPrice, setNewRobotMaxPrice] = useState<number>(650);
   const [newRobotStep, setNewRobotStep] = useState<number>(1);
+  const [newRobotStepType, setNewRobotStepType] = useState<'tl' | 'percent'>('tl');
+  const [newRobotStockGuard, setNewRobotStockGuard] = useState<number>(0);
+  const [newRobotExcludedStores, setNewRobotExcludedStores] = useState<string[]>([]);
+  const [newRobotExcludedInput, setNewRobotExcludedInput] = useState<string>('');
+  const [newRobotProductSearch, setNewRobotProductSearch] = useState<string>('');
+
+  // Faz 16: Robot Listesi Sekme, Arama, Kanal Filtresi & 3 Sekmeli İncele Modalı
+  const [robotStatusTab, setRobotStatusTab] = useState<'all' | 'active' | 'error' | 'passive'>('all');
+  const [robotSearch, setRobotSearch] = useState('');
+  const [robotChannelFilter, setRobotChannelFilter] = useState<'all' | 'trendyol' | 'hepsiburada'>('all');
+  const [selectedRobotItemId, setSelectedRobotItemId] = useState<string | null>(null);
 
   // XML Fiyat Ayarı (% Yüzde + Ekstra TL) state'leri (aktif mağazanın XML kaynağından senkronize)
   const primaryXmlRuleTy = xmlSources[0]?.marketplacePriceRules?.Trendyol?.[0];
@@ -456,9 +474,130 @@ export default function BulkAndRobotView({
     );
   };
 
-  const activeRobotCount = priceRobotItems.filter((r) => r.isActive).length;
+  const productById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
 
-  const formatRepricingReason = (reasonCode: string, lockReason: string) => {
+  const getRobotDerivedError = useCallback(
+    (item: PriceRobotItem): string | null => {
+      if (item.lastErrorMessage) return item.lastErrorMessage;
+      const prod = productById.get(item.productId);
+      if (!prod) return 'Ürün katalogda bulunamadı.';
+      if (prod.status === 'passive') return 'Ürün katalogda pasif durumda.';
+      if (Number(prod.netAvailableStock || 0) <= 0) return 'Ürün stoğu tükendi (Net stok: 0).';
+      return null;
+    },
+    [productById]
+  );
+
+  const getRobotStatus = useCallback(
+    (item: PriceRobotItem): 'active' | 'error' | 'passive' => {
+      if (!item.isActive) return 'passive';
+      if (getRobotDerivedError(item)) return 'error';
+      return 'active';
+    },
+    [getRobotDerivedError]
+  );
+
+  const robotCounts = useMemo(() => {
+    let active = 0;
+    let error = 0;
+    let passive = 0;
+    for (const item of priceRobotItems) {
+      const st = getRobotStatus(item);
+      if (st === 'active') active += 1;
+      else if (st === 'error') error += 1;
+      else passive += 1;
+    }
+    return { all: priceRobotItems.length, active, error, passive };
+  }, [priceRobotItems, getRobotStatus]);
+
+  const filteredRobotItems = useMemo(() => {
+    const q = robotSearch.trim().toLocaleLowerCase('tr-TR');
+    return priceRobotItems.filter((item) => {
+      if (robotStatusTab !== 'all' && getRobotStatus(item) !== robotStatusTab) return false;
+      if (robotChannelFilter !== 'all' && item.marketplace !== robotChannelFilter) return false;
+      if (q) {
+        const prod = productById.get(item.productId);
+        const hay = `${item.productTitle} ${item.stockCode} ${item.marketplaceSkuOrUrl} ${prod?.barcode || ''}`.toLocaleLowerCase('tr-TR');
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [priceRobotItems, robotStatusTab, robotChannelFilter, robotSearch, getRobotStatus, productById]);
+
+  const selectedRobotItem = useMemo(
+    () =>
+      selectedRobotItemId
+        ? priceRobotItems.find((r) => r.id === selectedRobotItemId) || null
+        : null,
+    [priceRobotItems, selectedRobotItemId]
+  );
+
+  const filteredModalProducts = useMemo(() => {
+    const q = newRobotProductSearch.trim().toLocaleLowerCase('tr-TR');
+    if (!q) return products.slice(0, 200);
+    return products
+      .filter((p) =>
+        `${p.stockCode} ${p.title} ${p.barcode || ''}`.toLocaleLowerCase('tr-TR').includes(q)
+      )
+      .slice(0, 200);
+  }, [products, newRobotProductSearch]);
+
+  const activeRobotCount = priceRobotItems.filter((r) => r.isActive).length;
+  const autoRepricingEnabled = Boolean(tenant?.generalSettings?.autoRepricingEnabled);
+
+  const handleToggleAutoRepricing = async () => {
+    if (loading || !tenant) return;
+    const nextEnabled = !autoRepricingEnabled;
+    if (nextEnabled) {
+      const confirmed = await confirmDialog({
+        title: 'Otomatik 3 Saatlik Rekabet Robotunu Aç',
+        message:
+          'Bu ayarı açtığınızda aktif rekabet robotu ürünleriniz 3 saatte bir arka planda kontrol edilir ve Zarar Sınırı (Taban Fiyat) altına asla inmeden pazaryerinde otomatik güncellenir. İstediğiniz zaman tek tıkla tekrar kapatabilirsiniz. Devam etmek istiyor musunuz?',
+        confirmText: 'Evet, Otomatik Robotu Aç',
+        variant: 'warning'
+      });
+      if (!confirmed) return;
+    }
+
+    await runOperation(
+      {
+        title: nextEnabled
+          ? 'Otomatik 3 Saatlik Robot Açılıyor'
+          : 'Otomatik 3 Saatlik Robot Kapatılıyor',
+        description: 'Mağaza otomatik rekabet ayarı kaydediliyor...',
+        mode: 'blocking'
+      },
+      async () => {
+        setLoading(true);
+        try {
+          const res = await apiPost('/api/state', {
+            action: 'update_tenant_settings',
+            settings: {
+              generalSettings: {
+                ...(tenant.generalSettings || {}),
+                autoRepricingEnabled: nextEnabled
+              }
+            }
+          });
+          if (res.ok) {
+            await onRefresh();
+            notify(
+              nextEnabled
+                ? 'Otomatik 3 saatlik rekabet robotu mağazanız için aktifleştirildi.'
+                : 'Otomatik rekabet robotu kapatıldı. Bundan sonra yalnızca manuel "Önizle & Çalıştır" ile çalışacaktır.',
+              'success'
+            );
+          } else {
+            notify(res.message || 'Otomatik robot ayarı güncellenemedi.', 'error');
+          }
+        } finally {
+          setLoading(false);
+        }
+      }
+    );
+  };
+
+  const formatRepricingReason = (reasonCode: string, lockReason?: string) => {
     const code = lockReason && lockReason !== 'none' ? lockReason : reasonCode;
     switch (code) {
       case 'undercut_competitor':
@@ -475,6 +614,8 @@ export default function BulkAndRobotView({
         return 'Zarar sınırında (Taban Fiyat) durdu';
       case 'emergency_floor_rescue':
         return 'Zarar koruma — taban fiyata çıkarıldı';
+      case 'low_stock_guard':
+        return 'Stok koruması — fiyat indirme durduruldu';
       case 'campaign_locked':
         return 'Kampanya kilitli (Değiştirilmedi)';
       case 'xml_drop_circuit_breaker':
@@ -565,11 +706,18 @@ export default function BulkAndRobotView({
             marketplace: newRobotMarketplace,
             minFloorPrice: newRobotMinPrice,
             maxCeilingPrice: newRobotMaxPrice,
-            stepAmount: newRobotStep
+            stepAmount: newRobotStep,
+            stepType: newRobotStepType,
+            stopUndercutBelowStock: Math.max(0, Math.floor(newRobotStockGuard || 0)),
+            excludedStores: newRobotExcludedStores
           });
           if (res.ok) {
             setStage('Rekabet robotu listesi güncelleniyor...');
             setShowAddRobotModal(false);
+            setNewRobotExcludedStores([]);
+            setNewRobotExcludedInput('');
+            setNewRobotStockGuard(0);
+            setNewRobotStepType('tl');
             await onRefresh();
             notify(res.message, 'success');
           } else {
@@ -1708,149 +1856,373 @@ export default function BulkAndRobotView({
           {/* Faz 14: Kategori P25/P50/P75 & Tekil Barkodlu XML Fırsat Radarı */}
           <OpportunityRadarPanel onRefresh={onRefresh} notify={notify} />
 
-          <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div>
-              <h3 className="text-base font-bold text-slate-900">
-                Trendyol &amp; Hepsiburada Buybox Fiyat Rekabet Robotu
-              </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Yalnızca aşağıdaki listeye eklediğiniz <strong>{activeRobotCount} aktif ürün</strong>{' '}
-                üzerinde çalışır. Önce hangi fiyatların değişeceğini önizler, siz onayladığınızda
-                canlı pazaryeri fiyatlarını günceller.
-              </p>
+          <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Trendyol &amp; Hepsiburada Buybox Fiyat Rekabet Robotu
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Yalnızca aşağıdaki listeye eklediğiniz <strong>{activeRobotCount} aktif ürün</strong>{' '}
+                  üzerinde çalışır. Önce hangi fiyatların değişeceğini önizler, siz onayladığınızda
+                  canlı pazaryeri fiyatlarını günceller.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                {tenant && (
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoRepricingEnabled}
+                    onClick={handleToggleAutoRepricing}
+                    disabled={loading}
+                    className={`min-h-[42px] px-3.5 py-2 rounded-lg border text-xs font-bold inline-flex items-center gap-2 transition cursor-pointer disabled:opacity-50 ${
+                      autoRepricingEnabled
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                        : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Clock className="w-4 h-4 shrink-0" />
+                    <span>
+                      Otomatik 3 Saatlik:{' '}
+                      <strong>{autoRepricingEnabled ? 'AÇIK' : 'KAPALI'}</strong>
+                    </span>
+                    <span
+                      className={`w-8 h-4.5 rounded-full transition relative inline-flex items-center ${
+                        autoRepricingEnabled ? 'bg-emerald-600' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`block w-3.5 h-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                          autoRepricingEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                  </button>
+                )}
+                <button
+                  onClick={() => setShowAddRobotModal(true)}
+                  className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  Robota Ürün Ekle
+                </button>
+                <button
+                  onClick={handlePreviewPriceRobot}
+                  disabled={loading || activeRobotCount === 0}
+                  className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+                  {loading
+                    ? 'Önizleniyor...'
+                    : `Önizle & Çalıştır (${activeRobotCount} Aktif Ürün)`}
+                </button>
+              </div>
             </div>
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto">
-              <button
-                onClick={() => setShowAddRobotModal(true)}
-                className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+
+            {/* Hatalı Robot Üst Uyarı Bandı */}
+            {robotCounts.error > 0 && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-rose-800 font-semibold">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>
+                    <strong>{robotCounts.error} robot çalışamıyor</strong> (stok tükendi, ürün pasif
+                    veya pazaryeri ilanı eşleşemedi).
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRobotStatusTab('error')}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer shrink-0 self-start sm:self-auto"
+                >
+                  Hataları Göster
+                </button>
+              </div>
+            )}
+
+            {/* Sayaçlı Durum Sekmeleri + Arama + Kanal Filtresi */}
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pt-1">
+              <div
+                role="tablist"
+                aria-label="Rekabet robotu durum filtreleri"
+                className="flex overflow-x-auto no-scrollbar items-center gap-1.5"
               >
-                <Plus className="w-4 h-4" />
-                Robota Ürün Ekle
-              </button>
-              <button
-                onClick={handlePreviewPriceRobot}
-                disabled={loading || activeRobotCount === 0}
-                className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
-                {loading
-                  ? 'Önizleniyor...'
-                  : `Önizle & Çalıştır (${activeRobotCount} Aktif Ürün)`}
-              </button>
+                {[
+                  { id: 'all' as const, label: 'Tümü', count: robotCounts.all, activeCls: 'bg-slate-900 text-white border-slate-900' },
+                  { id: 'active' as const, label: 'Aktif', count: robotCounts.active, activeCls: 'bg-emerald-600 text-white border-emerald-600' },
+                  { id: 'error' as const, label: 'Hatalı', count: robotCounts.error, activeCls: 'bg-rose-600 text-white border-rose-600' },
+                  { id: 'passive' as const, label: 'Pasif', count: robotCounts.passive, activeCls: 'bg-slate-600 text-white border-slate-600' }
+                ].map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={robotStatusTab === t.id}
+                    onClick={() => setRobotStatusTab(t.id)}
+                    className={`shrink-0 whitespace-nowrap min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                      robotStatusTab === t.id
+                        ? t.activeCls
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {t.label} ({t.count})
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="relative flex-1 sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={robotSearch}
+                    onChange={(e) => setRobotSearch(e.target.value)}
+                    placeholder="Ürün adı, stok kodu veya barkod..."
+                    className="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-300 text-xs bg-white"
+                  />
+                </div>
+                <select
+                  value={robotChannelFilter}
+                  onChange={(e) => setRobotChannelFilter(e.target.value as any)}
+                  aria-label="Pazaryeri kanal filtresi"
+                  className="px-3 py-2 rounded-lg border border-slate-300 text-xs font-semibold bg-white text-slate-700"
+                >
+                  <option value="all">Tüm Kanallar</option>
+                  <option value="trendyol">Trendyol</option>
+                  <option value="hepsiburada">Hepsiburada</option>
+                </select>
+              </div>
             </div>
           </div>
 
           <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-            {/* Mobil Robot Kartları */}
-            <div className="md:hidden divide-y divide-slate-200">
-              {priceRobotItems.map((item) => (
-                <div key={`mrobot-${item.id}`} className="p-4 space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-semibold text-slate-900 text-xs line-clamp-2">
-                        {item.productTitle}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                        {item.stockCode} •{' '}
-                        <span className="uppercase font-bold text-orange-600">
-                          {item.marketplace}
-                        </span>
-                      </div>
-                    </div>
-                    <span
-                      className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold ${
-                        item.buyboxRank === 1
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-amber-50 text-amber-700 border border-amber-200'
-                      }`}
-                    >
-                      {item.buyboxRank}. Sıra
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
-                      <div className="text-[10px] text-slate-500">Fiyatımız</div>
-                      <div className="font-bold text-slate-900">
-                        {item.currentPrice.toFixed(2)} TL
-                      </div>
-                    </div>
-                    <div className="p-2 rounded-lg bg-blue-50/70 border border-blue-200">
-                      <div className="text-[10px] text-blue-700">
-                        Buybox ({item.competitorStore})
-                      </div>
-                      <div className="font-bold text-blue-700">
-                        {item.buyboxPrice.toFixed(2)} TL
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-rose-600 font-semibold">
-                      Dip: {item.minFloorPrice.toFixed(2)} TL
-                    </span>
-                    <span className="text-emerald-700 font-semibold">
-                      Tavan: {item.maxCeilingPrice.toFixed(2)} TL
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-500 uppercase">
-                    <th className="py-3.5 px-4">ÜRÜN / STOK KODU</th>
-                    <th className="py-3.5 px-4">PAZARYERİ</th>
-                    <th className="py-3.5 px-4">MEVCUT FİYATIMIZ</th>
-                    <th className="py-3.5 px-4">BUYBOX FİYATI</th>
-                    <th className="py-3.5 px-4">DİP / TAVAN FİYAT</th>
-                    <th className="py-3.5 px-4">BUYBOX SIRASI</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 text-sm">
-                  {priceRobotItems.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-50">
-                      <td className="py-3.5 px-4">
-                        <div className="font-semibold text-slate-900">{item.productTitle}</div>
-                        <div className="text-xs font-mono text-slate-500">{item.stockCode}</div>
-                      </td>
-                      <td className="py-3.5 px-4 uppercase font-bold text-xs text-orange-600">
-                        {item.marketplace}
-                      </td>
-                      <td className="py-3.5 px-4 font-bold text-slate-900">
-                        {item.currentPrice.toFixed(2)} TL
-                      </td>
-                      <td className="py-3.5 px-4 font-bold text-blue-600">
-                        {item.buyboxPrice.toFixed(2)} TL
-                        <div className="text-[11px] font-normal text-slate-500">
-                          Rakip: {item.competitorStore}
+            {filteredRobotItems.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                Seçili filtreye uygun rekabet robotu ürünü bulunamadı.
+              </div>
+            ) : (
+              <>
+                {/* Mobil Robot Kartları */}
+                <div className="md:hidden divide-y divide-slate-200">
+                  {filteredRobotItems.map((item) => {
+                    const rowError = getRobotDerivedError(item);
+                    const buyboxGap =
+                      item.buyboxRank > 1 &&
+                      item.buyboxPrice > 0 &&
+                      item.currentPrice > item.buyboxPrice
+                        ? Number((item.currentPrice - item.buyboxPrice).toFixed(2))
+                        : 0;
+                    return (
+                      <div key={`mrobot-${item.id}`} className="p-4 space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 text-xs line-clamp-2">
+                              {item.productTitle}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              {item.stockCode} •{' '}
+                              <span className="uppercase font-bold text-orange-600">
+                                {item.marketplace}
+                              </span>
+                              {!item.isActive && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-sans font-bold">
+                                  Pasif
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <span
+                              className={`inline-block px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                                item.buyboxRank === 1
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-50 text-amber-700 border border-amber-200'
+                              }`}
+                            >
+                              {item.buyboxRank}. Sıra
+                            </span>
+                            {buyboxGap > 0 && (
+                              <div className="text-[10px] font-bold text-amber-700 mt-0.5">
+                                Buybox&apos;a {buyboxGap.toFixed(2)} ₺
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </td>
-                      <td className="py-3.5 px-4 text-xs">
-                        <span className="text-rose-600 font-semibold">
-                          Dip: {item.minFloorPrice.toFixed(2)} TL
-                        </span>
-                        {' / '}
-                        <span className="text-emerald-700 font-semibold">
-                          Tavan: {item.maxCeilingPrice.toFixed(2)} TL
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <span
-                          className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                            item.buyboxRank === 1
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : 'bg-amber-50 text-amber-700 border border-amber-200'
-                          }`}
-                        >
-                          {item.buyboxRank}. Sırada
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+
+                        {rowError && item.isActive && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] font-semibold text-rose-700">
+                            {rowError}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-2 text-xs">
+                          <div className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                            <div className="text-[10px] text-slate-500">Fiyatımız</div>
+                            <div className="font-bold font-mono text-slate-900">
+                              {item.currentPrice.toFixed(2)} ₺
+                            </div>
+                          </div>
+                          <div className="p-2 rounded-lg bg-blue-50/70 border border-blue-200">
+                            <div className="text-[10px] text-blue-700 truncate">
+                              Buybox ({item.competitorStore || '—'})
+                            </div>
+                            <div className="font-bold font-mono text-blue-700">
+                              {item.buyboxPrice > 0 ? `${item.buyboxPrice.toFixed(2)} ₺` : '—'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <div>
+                            <span className="text-rose-600 font-semibold">
+                              Dip: {item.minFloorPrice.toFixed(2)} ₺
+                            </span>
+                            {' / '}
+                            <span className="text-emerald-700 font-semibold">
+                              Tavan: {item.maxCeilingPrice.toFixed(2)} ₺
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedRobotItemId(item.id)}
+                            className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                            İncele
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-500 uppercase">
+                        <th className="py-3.5 px-4">ÜRÜN / STOK KODU</th>
+                        <th className="py-3.5 px-4">PAZARYERİ</th>
+                        <th className="py-3.5 px-4">MEVCUT FİYATIMIZ</th>
+                        <th className="py-3.5 px-4">BUYBOX FİYATI</th>
+                        <th className="py-3.5 px-4">DİP / TAVAN &amp; KURAL</th>
+                        <th className="py-3.5 px-4">BUYBOX SIRASI</th>
+                        <th className="py-3.5 px-4 text-right">İŞLEM</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 text-sm">
+                      {filteredRobotItems.map((item) => {
+                        const rowError = getRobotDerivedError(item);
+                        const buyboxGap =
+                          item.buyboxRank > 1 &&
+                          item.buyboxPrice > 0 &&
+                          item.currentPrice > item.buyboxPrice
+                            ? Number((item.currentPrice - item.buyboxPrice).toFixed(2))
+                            : 0;
+                        return (
+                          <tr
+                            key={item.id}
+                            className={`hover:bg-slate-50 ${!item.isActive ? 'opacity-65' : ''}`}
+                          >
+                            <td className="py-3.5 px-4 max-w-[260px]">
+                              <div className="font-semibold text-slate-900 line-clamp-1">
+                                {item.productTitle}
+                              </div>
+                              <div className="text-xs font-mono text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                <span>{item.stockCode}</span>
+                                {!item.isActive && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-sans text-[10px] font-bold">
+                                    Pasif
+                                  </span>
+                                )}
+                                {item.lockReason === 'low_stock_guard' && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-sans text-[10px] font-bold">
+                                    Stok Korumasında
+                                  </span>
+                                )}
+                              </div>
+                              {rowError && item.isActive && (
+                                <div className="text-[11px] font-semibold text-rose-600 mt-1">
+                                  {rowError}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4 uppercase font-bold text-xs text-orange-600">
+                              {item.marketplace}
+                            </td>
+                            <td className="py-3.5 px-4 font-bold font-mono tabular-nums text-slate-900">
+                              {item.currentPrice.toFixed(2)} ₺
+                            </td>
+                            <td className="py-3.5 px-4 font-bold font-mono tabular-nums text-blue-600">
+                              {item.buyboxPrice > 0 ? `${item.buyboxPrice.toFixed(2)} ₺` : '—'}
+                              <div className="text-[11px] font-sans font-normal text-slate-500 truncate max-w-[160px]">
+                                Rakip: {item.competitorStore || '—'}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 text-xs">
+                              <div className="font-mono tabular-nums">
+                                <span className="text-rose-600 font-semibold">
+                                  Dip: {item.minFloorPrice.toFixed(2)} ₺
+                                </span>
+                                {' / '}
+                                <span className="text-emerald-700 font-semibold">
+                                  Tavan: {item.maxCeilingPrice.toFixed(2)} ₺
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                Adım:{' '}
+                                {item.stepType === 'percent'
+                                  ? `%${item.stepAmount}`
+                                  : `${item.stepAmount.toFixed(2)} ₺`}
+                                {Number(item.stopUndercutBelowStock || 0) > 0
+                                  ? ` • Stok ≤ ${item.stopUndercutBelowStock} koruma`
+                                  : ''}
+                                {(item.excludedStores || []).length > 0
+                                  ? ` • ${item.excludedStores.length} mağaza hariç`
+                                  : ''}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <span
+                                className={`inline-block px-2.5 py-1 rounded-full text-xs font-bold ${
+                                  item.buyboxRank === 1
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                }`}
+                              >
+                                {item.buyboxRank}. Sırada
+                              </span>
+                              <div className="text-[11px] font-semibold mt-1">
+                                {item.buyboxRank === 1 ? (
+                                  <span className="text-emerald-700">
+                                    {item.hasMultipleSellers ? 'Buybox Sizde' : 'Tek Satıcı'}
+                                  </span>
+                                ) : buyboxGap > 0 ? (
+                                  <span className="text-amber-700 font-mono tabular-nums">
+                                    Buybox&apos;a {buyboxGap.toFixed(2)} ₺
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">Takip ediliyor</span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedRobotItemId(item.id)}
+                                className="px-3 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <SlidersHorizontal className="w-3.5 h-3.5" />
+                                İncele
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1904,8 +2276,8 @@ export default function BulkAndRobotView({
       {/* Robota Ürün Ekle Modalı */}
       {showAddRobotModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div className="bg-white rounded-t-2xl sm:rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="p-4 bg-slate-900 text-white flex items-center justify-between">
+          <div className="bg-white rounded-t-2xl sm:rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden max-h-[90dvh] flex flex-col">
+            <div className="p-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
               <h3 className="text-sm font-bold">Rekabet Robotuna Ürün Ekle</h3>
               <button
                 onClick={() => setShowAddRobotModal(false)}
@@ -1914,69 +2286,174 @@ export default function BulkAndRobotView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-4 sm:p-5 space-y-4 text-sm">
+            <div className="p-4 sm:p-5 space-y-4 text-sm overflow-y-auto flex-1">
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Ürün Seçin</label>
+                <label className="block text-xs font-bold text-slate-600 mb-1">Ürün Ara &amp; Seçin</label>
+                <input
+                  type="text"
+                  value={newRobotProductSearch}
+                  onChange={(e) => setNewRobotProductSearch(e.target.value)}
+                  placeholder="Stok kodu, ürün adı veya barkod ile filtrele..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs mb-2"
+                />
                 <select
                   value={newRobotProductId}
                   onChange={(e) => setNewRobotProductId(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-lg border border-slate-300 bg-white"
+                  className="w-full px-3 py-2.5 rounded-lg border border-slate-300 bg-white text-xs"
                 >
-                  {products.map((p) => (
+                  {filteredModalProducts.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.stockCode} - {p.title}
                     </option>
                   ))}
                 </select>
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Pazaryeri</label>
-                <select
-                  value={newRobotMarketplace}
-                  onChange={(e) => setNewRobotMarketplace(e.target.value as any)}
-                  className="w-full px-3 py-2.5 rounded-lg border border-slate-300 bg-white"
-                >
-                  <option value="trendyol">Trendyol</option>
-                  <option value="hepsiburada">Hepsiburada</option>
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">Pazaryeri</label>
+                  <select
+                    value={newRobotMarketplace}
+                    onChange={(e) => setNewRobotMarketplace(e.target.value as any)}
+                    className="w-full px-3 py-2.5 rounded-lg border border-slate-300 bg-white text-xs"
+                  >
+                    <option value="trendyol">Trendyol</option>
+                    <option value="hepsiburada">Hepsiburada</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">Değişim Türü</label>
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-300 bg-slate-50">
+                    <button
+                      type="button"
+                      onClick={() => setNewRobotStepType('tl')}
+                      className={`py-1.5 rounded text-xs font-bold cursor-pointer ${
+                        newRobotStepType === 'tl' ? 'bg-blue-600 text-white' : 'text-slate-600'
+                      }`}
+                    >
+                      Fiyat (₺)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewRobotStepType('percent')}
+                      className={`py-1.5 rounded text-xs font-bold cursor-pointer ${
+                        newRobotStepType === 'percent' ? 'bg-blue-600 text-white' : 'text-slate-600'
+                      }`}
+                    >
+                      Yüzde (%)
+                    </button>
+                  </div>
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">
-                    Dip Fiyat (TL)
+                    Dip Fiyat (₺)
                   </label>
                   <input
                     type="number"
                     value={newRobotMinPrice}
                     onChange={(e) => setNewRobotMinPrice(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">
-                    Tavan Fiyat (TL)
+                    Tavan Fiyat (₺)
                   </label>
                   <input
                     type="number"
                     value={newRobotMaxPrice}
                     onChange={(e) => setNewRobotMaxPrice(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">
-                    Adım (TL)
+                    {newRobotStepType === 'percent' ? 'Adım (%)' : 'Adım (₺)'}
                   </label>
                   <input
                     type="number"
+                    min={0.1}
+                    step={0.5}
                     value={newRobotStep}
                     onChange={(e) => setNewRobotStep(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono"
                   />
                 </div>
               </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  Stoğa Göre Rekabet — Kritik Stok Eşiği (0 = Kapalı)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={newRobotStockGuard}
+                  onChange={(e) => setNewRobotStockGuard(Math.max(0, Number(e.target.value)))}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono"
+                  placeholder="Örn: 3 (Stok 3 veya altına inince fiyat indirmeyi durdurur)"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  Hariç Tutulan Mağazalar (Opsiyonel)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newRobotExcludedInput}
+                    onChange={(e) => setNewRobotExcludedInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const clean = newRobotExcludedInput.trim();
+                        if (clean && !newRobotExcludedStores.includes(clean)) {
+                          setNewRobotExcludedStores((prev) => [...prev, clean]);
+                        }
+                        setNewRobotExcludedInput('');
+                      }
+                    }}
+                    placeholder="Örn: Marka Resmi Mağazası"
+                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = newRobotExcludedInput.trim();
+                      if (clean && !newRobotExcludedStores.includes(clean)) {
+                        setNewRobotExcludedStores((prev) => [...prev, clean]);
+                      }
+                      setNewRobotExcludedInput('');
+                    }}
+                    className="px-3 py-2 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer"
+                  >
+                    + Ekle
+                  </button>
+                </div>
+                {newRobotExcludedStores.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-2">
+                    {newRobotExcludedStores.map((st) => (
+                      <span
+                        key={st}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 border border-slate-300 text-[11px] font-semibold text-slate-700"
+                      >
+                        {st}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNewRobotExcludedStores((prev) => prev.filter((x) => x !== st))
+                          }
+                          className="hover:text-rose-600 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
-            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col-reverse sm:flex-row justify-end gap-2 pb-safe">
+            <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col-reverse sm:flex-row justify-end gap-2 pb-safe shrink-0">
               <button
                 onClick={() => setShowAddRobotModal(false)}
                 disabled={loading}
@@ -1995,6 +2472,18 @@ export default function BulkAndRobotView({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Faz 16: 3 Sekmeli Ürün Detay Modalı (Sıralama | Ayarlar | Geçmiş + 24 Saat Grafik) */}
+      {selectedRobotItem && (
+        <RobotItemDetailModal
+          item={selectedRobotItem}
+          product={productById.get(selectedRobotItem.productId)}
+          onClose={() => setSelectedRobotItemId(null)}
+          onRefresh={onRefresh}
+          notify={notify}
+          formatReason={formatRepricingReason}
+        />
       )}
 
       {/* Buybox 2 Aşamalı Güvenli Önizleme & Onay Modalı (Faz 15) */}

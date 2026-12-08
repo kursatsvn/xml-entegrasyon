@@ -24,7 +24,8 @@ export type RepricingReasonCode =
   | 'campaign_locked'
   | 'xml_drop_circuit_breaker'
   | 'bot_war_cooldown'
-  | 'duplicate_payload_15m_guard';
+  | 'duplicate_payload_15m_guard'
+  | 'low_stock_guard';
 
 export interface RepricingDecisionInput {
   marketplace: 'trendyol' | 'hepsiburada';
@@ -34,6 +35,8 @@ export interface RepricingDecisionInput {
   autoFloorFromCost?: boolean;
   maxCeilingPrice: number;
   stepAmount: number;
+  stepType?: 'tl' | 'percent';
+  stopUndercutBelowStock?: number;
   strategyMode?: RepricingStrategyMode;
   enableUpRepricing?: boolean;
   respectBaremDeadzone?: boolean;
@@ -103,6 +106,12 @@ export function decideOptimalPrice(input: RepricingDecisionInput): RepricingDeci
     Math.max(effectiveFloor, Number(input.maxCeilingPrice) || currentPrice * 1.35)
   );
   const step = Math.max(0.1, Number(input.stepAmount) || 1);
+  const stepType: 'tl' | 'percent' = input.stepType === 'percent' ? 'percent' : 'tl';
+  const resolveStepDelta = (referencePrice: number): number =>
+    stepType === 'percent'
+      ? round2(Math.max(0.1, Math.max(0, referencePrice) * (step / 100)))
+      : step;
+  const minStockGuard = Math.max(0, Math.floor(Number(input.stopUndercutBelowStock) || 0));
   const strategy = input.strategyMode || 'win_buybox';
   const enableUp = input.enableUpRepricing !== false;
   const respectBarem = input.respectBaremDeadzone !== false;
@@ -165,7 +174,7 @@ export function decideOptimalPrice(input: RepricingDecisionInput): RepricingDeci
       shouldUpdate: diff >= 0.05,
       targetPrice: diff >= 0.05 ? finalPrice : currentPrice,
       effectiveFloorPrice: effectiveFloor,
-      reasonCode: diff >= 0.05 ? finalReason : 'no_change',
+      reasonCode: diff >= 0.05 || lockReason !== 'none' ? finalReason : 'no_change',
       lockReason,
       expectedNetProfitTl,
       nextConsecutiveUndercutCount: nextUndercuts,
@@ -191,6 +200,11 @@ export function decideOptimalPrice(input: RepricingDecisionInput): RepricingDeci
 
   // 4. DURUM A — Buybox Bizde Değil (buyboxRank > 1)
   if (input.buyboxRank > 1 && input.buyboxPrice > 0) {
+    // Stoğa Göre Rekabet Et (Faz 16): Kritik stok eşiğinde fiyat kırmayı otomatik durdur
+    if (minStockGuard > 0 && qty <= minStockGuard) {
+      return finalize(currentPrice, 'low_stock_guard', 'low_stock_guard', prevUndercuts, null);
+    }
+
     // Cooldown aktif mi? (Bot savaşı soğutma penceresi)
     if (input.cooldownUntilIso) {
       const cdMs = new Date(input.cooldownUntilIso).getTime();
@@ -205,12 +219,13 @@ export function decideOptimalPrice(input: RepricingDecisionInput): RepricingDeci
       return finalize(currentPrice, 'bot_war_cooldown', 'bot_war_cooldown', 0, cooldownUntil);
     }
 
+    const stepDelta = resolveStepDelta(input.buyboxPrice);
     const desired =
       strategy === 'match_buybox'
         ? input.buyboxPrice
         : strategy === 'stay_above'
-          ? input.buyboxPrice + step
-          : input.buyboxPrice - step;
+          ? input.buyboxPrice + stepDelta
+          : input.buyboxPrice - stepDelta;
 
     if (desired < effectiveFloor) {
       // Rakip taban fiyatımızın (zarar eşiğimizin) altında satıyor -> tabana sabitle
@@ -271,10 +286,11 @@ export function decideOptimalPrice(input: RepricingDecisionInput): RepricingDeci
       const ratingBuffer =
         hasRatingDisadvantage || hasDispatchDisadvantage ? round2(p2 * 0.015) : 0;
 
-      const safeUnderP2 = round2(p2 - step - ratingBuffer);
+      const upStepDelta = resolveStepDelta(p2);
+      const safeUnderP2 = round2(p2 - upStepDelta - ratingBuffer);
       const targetUp = Math.min(ceilingCap, maxStepUpPrice, safeUnderP2);
 
-      if (targetUp > currentPrice + Math.max(0.5, step)) {
+      if (targetUp > currentPrice + Math.max(0.5, upStepDelta)) {
         return finalize(targetUp, 'up_reprice_second_seller', 'none', 0, null);
       }
     }
