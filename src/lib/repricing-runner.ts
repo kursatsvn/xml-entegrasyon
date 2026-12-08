@@ -15,6 +15,7 @@ import {
   calculateExactFloorPrice
 } from '@/lib/profit-intelligence';
 import { decideOptimalPrice } from '@/lib/repricing-engine';
+import { getFreshSharedMarketIntelMap } from '@/lib/storefront-intel';
 import { Product } from '@/types/sopyo';
 
 export interface RepricingRunSummary {
@@ -99,7 +100,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
     }
   }
 
-  const [tyBuyboxRes, hbBuyboxRes] = await Promise.all([
+  const [tyBuyboxRes, hbBuyboxRes, tyIntelMap, hbIntelMap] = await Promise.all([
     tyAcc && tyBarcodes.length > 0
       ? fetchTrendyolBuyboxInformation({ account: tyAcc, barcodes: tyBarcodes })
       : Promise.resolve({ ok: true, items: [] }),
@@ -109,7 +110,13 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
           hbSkus,
           myStoreName: hbAcc.storeName
         })
-      : Promise.resolve({ ok: true, orders: [] })
+      : Promise.resolve({ ok: true, orders: [] }),
+    tyBarcodes.length > 0
+      ? getFreshSharedMarketIntelMap('Trendyol', tyBarcodes)
+      : Promise.resolve(new Map()),
+    hbSkus.length > 0
+      ? getFreshSharedMarketIntelMap('Hepsiburada', hbSkus)
+      : Promise.resolve(new Map())
   ]);
 
   const tyMap = new Map(tyBuyboxRes.items.map((x) => [x.barcode, x]));
@@ -209,6 +216,20 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
 
     const floorRes = calculateExactFloorPrice(costInput);
 
+    // Faz 13: Paylaşımlı vitrin önbelleğinde taze kupon/sepet efektif fiyatı varsa rakip fiyatına yansıt
+    const sharedIntel =
+      item.marketplace === 'trendyol'
+        ? tyIntelMap.get(barcodeOrSku)
+        : hbIntelMap.get(barcodeOrSku);
+    const effectiveCompetitorPrice =
+      sharedIntel &&
+      sharedIntel.fetchStatus === 'ok' &&
+      sharedIntel.effectivePrice &&
+      sharedIntel.effectivePrice > 0 &&
+      (buyboxPrice <= 0 || sharedIntel.effectivePrice < buyboxPrice)
+        ? sharedIntel.effectivePrice
+        : buyboxPrice;
+
     const decision = decideOptimalPrice({
       marketplace: item.marketplace,
       currentPrice: oldPrice,
@@ -221,7 +242,7 @@ export async function runTenantRepricing(tenantId: string): Promise<RepricingRun
       enableUpRepricing: item.enableUpRepricing !== false,
       respectBaremDeadzone: item.respectBaremDeadzone !== false,
       buyboxRank,
-      buyboxPrice,
+      buyboxPrice: effectiveCompetitorPrice,
       hasMultipleSellers,
       secondSellerPrice,
       competitorRating,

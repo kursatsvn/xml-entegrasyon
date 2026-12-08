@@ -1,6 +1,6 @@
 # FAZ 13 — Vitrin Kampanya, Kupon ve Efektif Fiyat Zekası Planı *(Mevcut Vercel + Supabase Mimarisi)*
 
-> **Durum:** Planlandı *(Uygulama Sırası: Faz 10A $\rightarrow$ Faz 10B $\rightarrow$ Faz 11 $\rightarrow$ Faz 12 $\rightarrow$ **Faz 13**)*  
+> **Durum:** **Tamamlandı (08.12.2026)** *(Migration `0013_shared_market_intel` canlı Supabase'e uygulandı; `storefront-intel.ts`, `/api/storefront/intel` ve `repricing-runner.ts` efektif fiyat entegrasyonu tamamlandı).*
 > **Tahmini Geliştirme Süresi:** 4 – 5 İş Günü  
 > **Altyapı Kararı (08.12.2026):** Harici Hetzner VPS, Redis/BullMQ, Supabase Pro ve paket limitleri kapsamdan çıkarılmıştır. Tüm yapı doğrudan **mevcut Vercel Serverless + mevcut Supabase (`pg_cron` + `shared_market_intel` tablosu)** üzerinde sıfır ek sunucu maliyetiyle çalışacak şekilde sadeleştirilmiştir.  
 > **Ana Referans Rapor:** [REKABET_ROBOTU_VE_FIYAT_ZEKASI_ARASTIRMA_RAPORU.md](./REKABET_ROBOTU_VE_FIYAT_ZEKASI_ARASTIRMA_RAPORU.md)
