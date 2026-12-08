@@ -1,5 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getTenantData, readDbAsync, writeDbAsync } from '@/lib/store';
+import {
+  getTenantData,
+  listTenantsAndUsersAsync,
+  readTenantDbAsync,
+  writeDbAsync as rawWriteDbAsync,
+  writeTenantDbAsync
+} from '@/lib/store';
+import { createSupabaseAdminClient } from '@/lib/supabase';
+import { isFullSupabaseAuthMode, resolveAuthenticatedContext } from '@/lib/auth-server';
 import { calculateChannelPrices } from '@/lib/pricing-engine';
 import {
   enrichCategoryMappingWithAutoMatch,
@@ -9,13 +17,13 @@ import { inspectXmlFeedNodes, syncXmlFeedProducts } from '@/lib/xml-engine';
 import { sanitizeAndDeduplicateCatalog } from '@/lib/ai-sanitizer';
 import { sanitizeRichHtml } from '@/lib/html-sanitizer';
 import { mergeTenantGeneralSettings, syncLegacyTenantFields } from '@/lib/general-settings';
-import { resolveAuthenticatedContext } from '@/lib/auth-server';
 import { UrlGuardError, assertSafeExternalXmlUrl } from '@/lib/url-guard';
 import { StateActionSchema, formatZodError } from '@/lib/validators';
 import {
   archiveLiveTrendyolProducts,
   deleteLiveTrendyolProducts,
   fetchLiveTrendyolProducts,
+  fetchTrendyolSellerAddresses,
   publishProductsToMarketplace,
   pullOrdersFromMarketplace,
   reconcileMarketplaceStaleOnSaleInventory,
@@ -49,6 +57,7 @@ import {
   Order,
   Product,
   Tenant,
+  UserProfile,
   XmlSource
 } from '@/types/sopyo';
 
@@ -74,8 +83,8 @@ function sanitizeLogoUrl(raw: unknown, fallback: string): string {
 
 export async function GET() {
   try {
-    const db = await readDbAsync();
-    const auth = await resolveAuthenticatedContext(db);
+    const directory = await listTenantsAndUsersAsync();
+    const auth = await resolveAuthenticatedContext(directory);
     if (!auth) {
       return NextResponse.json(
         { ok: false, message: 'Oturum gerekli. Lütfen giriş yapın.' },
@@ -84,6 +93,7 @@ export async function GET() {
     }
 
     const { tenantId, role } = auth;
+    const db = await readTenantDbAsync(tenantId);
     const data = getTenantData(tenantId, db);
 
     return NextResponse.json({
@@ -97,11 +107,12 @@ export async function GET() {
       },
       marketplaceAccounts: data.marketplaceAccounts.map(maskMarketplaceAccount),
       isSuperAdmin: role === 'super_admin',
-      allTenants: role === 'super_admin' ? db.tenants : [data.tenant],
+      allTenants: role === 'super_admin' ? directory.tenants : [data.tenant],
       allUsers:
         role === 'super_admin'
-          ? db.users.map(({ password: _password, clearPassword: _clear, ...rest }) => rest)
-          : []
+          ? directory.users.map(({ password: _password, clearPassword: _clear, ...rest }) => rest)
+          : [],
+      tenantStats: role === 'super_admin' ? directory.tenantStats : {}
     });
   } catch (err) {
     console.error('[api/state GET error]', err);
@@ -121,8 +132,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, message: 'Geçersiz JSON istek gövdesi.' }, { status: 400 });
     }
 
-    const db = await readDbAsync();
-    const auth = await resolveAuthenticatedContext(db);
+    const directory = await listTenantsAndUsersAsync();
+    const auth = await resolveAuthenticatedContext(directory);
     if (!auth) {
       return NextResponse.json(
         { ok: false, message: 'Oturum gerekli. Lütfen giriş yapın.' },
@@ -141,6 +152,185 @@ export async function POST(req: NextRequest) {
     const body = parsed.data as Record<string, any>;
     const action = parsed.data.action;
     const { tenantId, role, tenant: activeTenant } = auth;
+
+    // 0A. Süper Admin: Yeni Müşteri & Mağaza Oluştur (Kapalı B2B Kayıt)
+    if (action === 'admin_create_tenant') {
+      if (role !== 'super_admin') {
+        return NextResponse.json(
+          { ok: false, message: 'Bu işlem için Süper Admin yetkisi gereklidir.' },
+          { status: 403 }
+        );
+      }
+      const storeName = String(body.storeName || '').trim();
+      const fullName = String(body.fullName || '').trim();
+      const email = String(body.email || '').trim().toLowerCase();
+      const phone = String(body.phone || '').trim();
+      const password = String(body.password || '');
+      const plan = (body.plan || 'professional') as Tenant['plan'];
+      const maxXmlSources = Number(body.maxXmlSources || 5);
+      const maxProducts = Number(body.maxProducts || 25000);
+      const licenseExpiresAt =
+        String(body.licenseExpiresAt || '').trim() || '2027-12-31T23:59:59Z';
+
+      if (directory.users.some((u) => u.email.trim().toLowerCase() === email)) {
+        return NextResponse.json(
+          { ok: false, message: 'Bu e-posta adresi ile kayıtlı bir kullanıcı zaten var.' },
+          { status: 400 }
+        );
+      }
+
+      const newTenantId = `tenant-${Date.now()}`;
+      const newUserId = `user-${Date.now()}`;
+      const baseSlug =
+        storeName
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || `magaza-${Date.now()}`;
+      const slug = directory.tenants.some((t) => t.slug === baseSlug)
+        ? `${baseSlug}-${Date.now().toString().slice(-4)}`
+        : baseSlug;
+
+      const newTenant: Tenant = {
+        id: newTenantId,
+        name: storeName,
+        slug,
+        plan,
+        licenseExpiresAt,
+        isActive: true,
+        maxXmlSources,
+        maxProducts,
+        companyPhone: phone,
+        companyEmail: email,
+        companyAddress: '',
+        companyWebsite: '',
+        defaultVatRate: 20,
+        maskInvoiceProductNames: false,
+        defaultMaskedProductName: '',
+        cargoLabelTemplate: 'single',
+        cargoLabelShowStock: false,
+        cargoLabelShowProducts: true,
+        cargoLabelShowPrice: true,
+        cargoLabelShowSku: true,
+        cargoLabelFontSize: 7.7,
+        trendyolInvoiceNote:
+          'İş bu fatura tutarı DSM Grup Danışmanlık İletişim ve Satış Tic.A.Ş hesabına devredilmiştir.',
+        hepsiburadaInvoiceNote:
+          'İş bu fatura tutarı D-Market Elektronik Hiz. ve Tic. A.Ş. hesabına devredilmiştir.',
+        createdAt: new Date().toISOString()
+      };
+
+      let createdAuthUid: string | undefined;
+      if (isFullSupabaseAuthMode()) {
+        const admin = createSupabaseAdminClient();
+        if (!admin) {
+          return NextResponse.json(
+            { ok: false, message: 'Sunucu Supabase Admin istemcisi başlatılamadı.' },
+            { status: 500 }
+          );
+        }
+        const { data: authData, error: authErr } = await admin.auth.admin.createUser({
+          email,
+          password,
+          email_confirm: true,
+          user_metadata: {
+            full_name: fullName || storeName,
+            store_name: storeName,
+            tenant_id: newTenantId
+          }
+        });
+        if (authErr || !authData.user) {
+          const msg =
+            authErr?.message?.toLowerCase().includes('already') ||
+            authErr?.message?.toLowerCase().includes('registered')
+              ? 'Bu e-posta adresi ile kayıtlı bir kullanıcı zaten var.'
+              : `Kullanıcı hesabı oluşturulamadı: ${authErr?.message || 'Bilinmeyen hata'}`;
+          return NextResponse.json({ ok: false, message: msg }, { status: 400 });
+        }
+        createdAuthUid = authData.user.id;
+      }
+
+      const newUser: UserProfile = {
+        id: newUserId,
+        authUid: createdAuthUid,
+        tenantId: newTenantId,
+        email,
+        fullName: fullName || storeName,
+        phone,
+        role: 'owner',
+        password: createdAuthUid ? undefined : password,
+        clearPassword: Boolean(createdAuthUid),
+        isActive: true,
+        createdAt: new Date().toISOString()
+      };
+
+      const emptyNewTenantState = {
+        tenants: [newTenant],
+        users: [newUser],
+        marketplaceAccounts: [],
+        xmlSources: [],
+        xmlReports: [],
+        products: [],
+        categories: [],
+        brands: [],
+        variantGroups: [],
+        tags: [],
+        syncBatches: [],
+        priceRobotItems: [],
+        orders: [],
+        claims: [],
+        operationLogs: []
+      };
+
+      try {
+        await writeTenantDbAsync(newTenantId, emptyNewTenantState, { skipProducts: true });
+      } catch (writeErr) {
+        if (createdAuthUid) {
+          const admin = createSupabaseAdminClient();
+          await admin?.auth.admin.deleteUser(createdAuthUid).catch(() => {});
+        }
+        throw writeErr;
+      }
+
+      return NextResponse.json({
+        ok: true,
+        message: `"${storeName}" mağazası ve "${email}" yönetici hesabı başarıyla oluşturuldu.`,
+        tenant: newTenant
+      });
+    }
+
+    // 0B. Süper Admin: Herhangi Bir Mağazanın Durum / Limit / Lisansını Güncelle (İzole)
+    if (action === 'admin_update_tenant') {
+      if (role !== 'super_admin') {
+        return NextResponse.json(
+          { ok: false, message: 'Bu işlem için Süper Admin yetkisi gereklidir.' },
+          { status: 403 }
+        );
+      }
+      const targetId = String(body.targetTenantId || '');
+      const updates = (body.updates && typeof body.updates === 'object' ? body.updates : {}) as Partial<Tenant>;
+      const targetDb = await readTenantDbAsync(targetId, { skipProducts: true });
+      const idx = targetDb.tenants.findIndex((t) => t.id === targetId);
+      if (idx < 0) {
+        return NextResponse.json({ ok: false, message: 'Hedef mağaza bulunamadı.' }, { status: 404 });
+      }
+      const current = targetDb.tenants[idx];
+      const { id: _id, createdAt: _createdAt, ...allowedUpdates } = updates;
+      targetDb.tenants[idx] = {
+        ...current,
+        ...allowedUpdates,
+        id: current.id,
+        createdAt: current.createdAt
+      };
+      await writeTenantDbAsync(targetId, targetDb, { skipProducts: true });
+      return NextResponse.json({ ok: true, message: 'Mağaza yetki ve limitleri güncellendi.' });
+    }
+
+    // Kiracıya izole veritabanı okuma ve otomatik kiracı kapsamlı yazma sarmalayıcısı
+    const db = await readTenantDbAsync(tenantId);
+    const writeDbAsync = (
+      state: Parameters<typeof rawWriteDbAsync>[0],
+      opts?: Parameters<typeof rawWriteDbAsync>[1]
+    ) => rawWriteDbAsync(state, { ...opts, tenantId: opts?.tenantId ?? tenantId });
 
     // 1. XML Etiketlerini İncele (Sopyo Step 3 getXMLNodes.php)
     if (action === 'inspect_xml_nodes') {
@@ -196,7 +386,7 @@ export async function POST(req: NextRequest) {
           url: incoming.url || '',
           providerType: incoming.providerType || 'ticimax',
           extraNotes: incoming.extraNotes || '',
-          stockCodePrefix: incoming.stockCodePrefix ?? 'AX',
+          stockCodePrefix: incoming.stockCodePrefix ?? '',
           generateBarcode: incoming.generateBarcode ?? true,
           disableStockSync: incoming.disableStockSync ?? false,
           disablePriceSync: incoming.disablePriceSync ?? false,
@@ -932,8 +1122,24 @@ export async function POST(req: NextRequest) {
 
       const testResult = await testMarketplaceConnection(candidateAccount);
 
+      // Trendyol kaydedilirken sevkiyat/iade adres ID'leri boşsa canlı API'den otomatik çek
+      let autoAddr: Awaited<ReturnType<typeof fetchTrendyolSellerAddresses>> = {};
+      if (
+        testResult.ok &&
+        candidateAccount.marketplace === 'trendyol' &&
+        (!candidateAccount.shipmentAddressId || !candidateAccount.returningAddressId)
+      ) {
+        autoAddr = await fetchTrendyolSellerAddresses(candidateAccount);
+      }
+
       const updated: MarketplaceAccount = {
         ...candidateAccount,
+        shipmentAddressId: candidateAccount.shipmentAddressId || autoAddr.shipmentAddressId || '',
+        shipmentAddressText:
+          candidateAccount.shipmentAddressText || autoAddr.shipmentAddressText || '',
+        returningAddressId: candidateAccount.returningAddressId || autoAddr.returningAddressId || '',
+        returningAddressText:
+          candidateAccount.returningAddressText || autoAddr.returningAddressText || '',
         lastTestedAt: new Date().toISOString(),
         connectionStatus: testResult.ok ? 'connected' : 'error'
       };
@@ -1695,31 +1901,6 @@ export async function POST(req: NextRequest) {
       await writeDbAsync(db, { skipProducts: true });
 
       return NextResponse.json(result);
-    }
-
-    // 17. Süper Admin: Mağaza/Kullanıcı Yönetimi
-    if (action === 'admin_update_tenant') {
-      if (role !== 'super_admin') {
-        return NextResponse.json(
-          { ok: false, message: 'Bu işlem için Süper Admin yetkisi gereklidir.' },
-          { status: 403 }
-        );
-      }
-      const targetId = String(body.targetTenantId || '');
-      const updates = (body.updates && typeof body.updates === 'object' ? body.updates : {}) as Partial<Tenant>;
-      const idx = db.tenants.findIndex((t) => t.id === targetId);
-      if (idx >= 0) {
-        const current = db.tenants[idx];
-        const { id: _id, createdAt: _createdAt, ...allowedUpdates } = updates;
-        db.tenants[idx] = {
-          ...current,
-          ...allowedUpdates,
-          id: current.id,
-          createdAt: current.createdAt
-        };
-        await writeDbAsync(db, { skipProducts: true });
-      }
-      return NextResponse.json({ ok: true, message: 'Mağaza yetki ve limitleri güncellendi.' });
     }
 
     // 21. AI Katalog & İhlal Koruma Motorunu Manuel Çalıştır + Temizlenenleri Trendyol'a Gönder

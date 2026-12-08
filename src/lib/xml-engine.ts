@@ -207,8 +207,8 @@ export async function syncXmlFeedProducts(params: {
       readMappedValue(rawProd, tagMap?.description, ['Aciklama', 'OnYazi']) || ''
     );
     const brandName = String(
-      readMappedValue(rawProd, tagMap?.brand, ['Marka']) || "Aria's Closet"
-    );
+      readMappedValue(rawProd, tagMap?.brand, ['Marka']) || ''
+    ).trim();
     const categoryName = String(
       readMappedValue(rawProd, tagMap?.category, ['Kategori']) || 'Genel'
     );

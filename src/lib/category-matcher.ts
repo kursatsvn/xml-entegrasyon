@@ -302,15 +302,19 @@ export function resolveTrendyolBedenValueId(rawSize?: string): number {
 }
 
 export function resolveTrendyolBrandId(brandName?: string, mappedId?: number): number {
+  // Önce mağazanın eşlediği veya Trendyol API'den çözümlenen geçerli marka ID'si
+  if (mappedId && mappedId > 0 && mappedId !== 1845920 && mappedId !== 1791) {
+    return mappedId;
+  }
   const lower = (brandName || '').trim().toLocaleLowerCase('tr-TR');
+  if (!lower) return 0;
   if (lower.includes('monamise') || lower.includes('monamıse')) return 7990;
   if (lower.includes('tegan')) return 1741014;
   if (lower.includes('aesco')) return 2777249;
   if (lower.includes('normal tekstil')) return 2528416;
   if (lower.includes('aria')) return 995293;
-  // Eski geçersiz placeholder ID'leri (1845920, 1791) gerçek Aria's Closet (995293) ID'sine çevir
-  if (mappedId && mappedId !== 1845920 && mappedId !== 1791) return mappedId;
-  return 995293; // Aria's Closet
+  // Bilinmeyen markalarda başka kiracının markasına (995293) düşme; canlı API ile çözümlenecek
+  return 0;
 }
 
 export const MARKETPLACE_CATEGORY_CATALOG: MarketplaceCategoryOption[] = [

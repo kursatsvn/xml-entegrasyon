@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
-import { readDbAsync, writeDbAsync } from '@/lib/store';
+import { listTenantsAndUsersAsync, readDbAsync, writeDbAsync } from '@/lib/store';
 import {
   ADMIN_TENANT_COOKIE,
   SESSION_COOKIE,
@@ -16,13 +16,42 @@ import {
   isSupabaseAuthConfigured
 } from '@/lib/supabase/server';
 import { AuthActionSchema, formatZodError } from '@/lib/validators';
-import { Tenant, UserProfile } from '@/types/sopyo';
 
 export const dynamic = 'force-dynamic';
 
+// IP bazlı giriş hız sınırlayıcı (15 dakikada maks. 20 başarısız deneme)
+const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_RATE_MAX_ATTEMPTS = 20;
+const loginAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
+
+function getClientIp(req: NextRequest): string {
+  const fwd = req.headers.get('x-forwarded-for') || '';
+  return fwd.split(',')[0]?.trim() || req.headers.get('x-real-ip') || 'unknown';
+}
+
+function isLoginRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginAttemptsByIp.delete(ip);
+    return false;
+  }
+  return entry.count >= LOGIN_RATE_MAX_ATTEMPTS;
+}
+
+function recordFailedLoginAttempt(ip: string): void {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    loginAttemptsByIp.set(ip, { count: 1, resetAt: now + LOGIN_RATE_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
 export async function GET() {
   try {
-    const db = await readDbAsync({ skipProducts: true });
+    const db = await listTenantsAndUsersAsync();
     const auth = await resolveAuthenticatedContext(db);
 
     if (!auth) {
@@ -97,10 +126,33 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, message: 'Oturum kapatıldı.' });
     }
 
+    // 3. REGISTER (Kapalı B2B Modeli — Herkese açık kayıt devre dışı)
+    if (input.action === 'register') {
+      return NextResponse.json(
+        {
+          ok: false,
+          message:
+            'Açık kayıt kapalıdır. Yeni müşteri mağazaları yalnızca Süper Admin panelinden oluşturulmaktadır.'
+        },
+        { status: 403 }
+      );
+    }
+
     const db = await readDbAsync({ skipProducts: true });
 
     // 2. LOGIN
     if (input.action === 'login') {
+      const clientIp = getClientIp(req);
+      if (isLoginRateLimited(clientIp)) {
+        return NextResponse.json(
+          {
+            ok: false,
+            message: 'Çok fazla başarısız giriş denemesi. Lütfen 15 dakika sonra tekrar deneyin.'
+          },
+          { status: 429 }
+        );
+      }
+
       const { email, password } = input;
 
       if (isFullSupabaseAuthMode()) {
@@ -143,7 +195,7 @@ export async function POST(req: NextRequest) {
             user.authUid = authUid;
             user.clearPassword = true;
             delete user.password;
-            await writeDbAsync(db, { skipProducts: true });
+            await writeDbAsync(db, { skipProducts: true, tenantId: user.tenantId });
           }
 
           cookieStore.delete(ADMIN_TENANT_COOKIE);
@@ -230,6 +282,7 @@ export async function POST(req: NextRequest) {
           });
         }
 
+        recordFailedLoginAttempt(clientIp);
         return NextResponse.json(
           { ok: false, message: 'E-posta adresi veya şifre hatalı.' },
           { status: 401 }
@@ -246,6 +299,7 @@ export async function POST(req: NextRequest) {
       );
 
       if (!user) {
+        recordFailedLoginAttempt(clientIp);
         return NextResponse.json(
           { ok: false, message: 'E-posta adresi veya şifre hatalı.' },
           { status: 401 }
@@ -275,174 +329,6 @@ export async function POST(req: NextRequest) {
           fullName: user.fullName,
           role: user.role,
           tenantId: user.tenantId
-        }
-      });
-    }
-
-    // 3. REGISTER (Doğrudan aktif kayıt — email_confirm: true)
-    if (input.action === 'register') {
-      const { storeName, fullName, email, phone, password } = input;
-
-      if (db.users.some((u) => u.email.trim().toLowerCase() === email)) {
-        return NextResponse.json(
-          { ok: false, message: 'Bu e-posta adresi ile kayıtlı bir kullanıcı zaten var.' },
-          { status: 400 }
-        );
-      }
-
-      const tenantId = `tenant-${Date.now()}`;
-      const userId = `user-${Date.now()}`;
-      const baseSlug =
-        storeName
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '') || `magaza-${Date.now()}`;
-      const slug = db.tenants.some((t) => t.slug === baseSlug)
-        ? `${baseSlug}-${Date.now().toString().slice(-4)}`
-        : baseSlug;
-
-      const newTenant: Tenant = {
-        id: tenantId,
-        name: storeName,
-        slug,
-        plan: 'professional',
-        licenseExpiresAt: '2027-12-31T23:59:59Z',
-        isActive: true,
-        maxXmlSources: 5,
-        maxProducts: 25000,
-        companyPhone: phone,
-        companyEmail: email,
-        companyAddress: '',
-        companyWebsite: '',
-        defaultVatRate: 10,
-        maskInvoiceProductNames: false,
-        defaultMaskedProductName: 'Tekstil Ürünü',
-        cargoLabelTemplate: 'single',
-        cargoLabelShowStock: false,
-        cargoLabelShowProducts: true,
-        cargoLabelShowPrice: true,
-        cargoLabelShowSku: true,
-        cargoLabelFontSize: 7.7,
-        trendyolInvoiceNote:
-          'İş bu fatura tutarı DSM Grup Danışmanlık İletişim ve Satış Tic.A.Ş hesabına devredilmiştir.',
-        hepsiburadaInvoiceNote:
-          'İş bu fatura tutarı D-Market Elektronik Hiz. ve Tic. A.Ş. hesabına devredilmiştir.',
-        createdAt: new Date().toISOString()
-      };
-
-      if (isFullSupabaseAuthMode()) {
-        const admin = createSupabaseAdminClient();
-        const supabase = await createSupabaseSsrServerClient();
-        if (!admin || !supabase) {
-          return NextResponse.json(
-            { ok: false, message: 'Sunucu kimlik yapılandırması eksik.' },
-            { status: 500 }
-          );
-        }
-
-        const { data: authData, error: authErr } = await admin.auth.admin.createUser({
-          email,
-          password,
-          email_confirm: true,
-          user_metadata: {
-            full_name: fullName || storeName,
-            store_name: storeName,
-            tenant_id: tenantId
-          }
-        });
-
-        if (authErr || !authData.user) {
-          const msg =
-            authErr?.message?.toLowerCase().includes('already') ||
-            authErr?.message?.toLowerCase().includes('registered')
-              ? 'Bu e-posta adresi ile kayıtlı bir kullanıcı zaten var.'
-              : 'Kayıt oluşturulurken bir hata oluştu.';
-          return NextResponse.json({ ok: false, message: msg }, { status: 400 });
-        }
-
-        const newUser: UserProfile = {
-          id: userId,
-          authUid: authData.user.id,
-          tenantId,
-          email,
-          fullName: fullName || storeName,
-          phone,
-          role: 'owner',
-          clearPassword: true,
-          isActive: true,
-          createdAt: new Date().toISOString()
-        };
-
-        db.tenants.push(newTenant);
-        db.users.push(newUser);
-
-        try {
-          await writeDbAsync(db, { skipProducts: true });
-        } catch (writeErr) {
-          // Profil/mağaza kaydı başarısız olursa orphan Auth kullanıcısını geri al
-          await admin.auth.admin.deleteUser(authData.user.id).catch(() => {});
-          throw writeErr;
-        }
-
-        const { error: signInErr } = await supabase.auth.signInWithPassword({
-          email,
-          password
-        });
-
-        if (signInErr) {
-          console.error('[api/auth register auto-login error]', signInErr);
-        }
-
-        cookieStore.delete(ADMIN_TENANT_COOKIE);
-        cookieStore.delete(SESSION_COOKIE);
-
-        return NextResponse.json({
-          ok: true,
-          message: 'Mağaza ve kullanıcı kaydınız başarıyla oluşturuldu!',
-          user: {
-            id: newUser.id,
-            email: newUser.email,
-            fullName: newUser.fullName,
-            role: newUser.role,
-            tenantId: newTenant.id
-          }
-        });
-      }
-
-      // Yerel offline JSON geliştirme ortamı
-      const newUser: UserProfile = {
-        id: userId,
-        tenantId,
-        email,
-        fullName: fullName || storeName,
-        phone,
-        role: 'owner',
-        password,
-        isActive: true,
-        createdAt: new Date().toISOString()
-      };
-
-      db.tenants.push(newTenant);
-      db.users.push(newUser);
-      await writeDbAsync(db, { skipProducts: true });
-
-      const token = await signSessionToken({
-        userId: newUser.id,
-        tenantId: newTenant.id,
-        role: newUser.role
-      });
-
-      cookieStore.set(SESSION_COOKIE, token, getSessionCookieOptions());
-
-      return NextResponse.json({
-        ok: true,
-        message: 'Mağaza ve kullanıcı kaydınız başarıyla oluşturuldu!',
-        user: {
-          id: newUser.id,
-          email: newUser.email,
-          fullName: newUser.fullName,
-          role: newUser.role,
-          tenantId: newTenant.id
         }
       });
     }

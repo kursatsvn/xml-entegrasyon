@@ -32,7 +32,7 @@ export function isFullSupabaseAuthMode(): boolean {
 }
 
 export async function resolveAuthenticatedContext(
-  db: DatabaseState
+  db: Pick<DatabaseState, 'tenants' | 'users'>
 ): Promise<AuthenticatedContext | null> {
   const cookieStore = await cookies();
 

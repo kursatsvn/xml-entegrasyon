@@ -17,7 +17,11 @@ import {
   Save,
   Users,
   Building2,
-  ArrowRightLeft
+  ArrowRightLeft,
+  UserPlus,
+  Power,
+  Edit3,
+  X
 } from 'lucide-react';
 import GeneralSettingsPanel from '@/components/views/GeneralSettingsPanel';
 import { apiPost } from '@/lib/api-client';
@@ -48,9 +52,26 @@ export default function SettingsAndAdminView({
   onRefresh,
   notify
 }: SettingsAndAdminViewProps) {
-  const { runOperation, guardNavigation, clearAllDirtySources } = useOperation();
+  const { runOperation, confirmDialog, guardNavigation, clearAllDirtySources } = useOperation();
   const [tab, setTab] = useState<'integrations' | 'settings' | 'operations' | 'admin'>(initialTab);
   const [loading, setLoading] = useState(false);
+
+  // Süper Admin: Yeni Müşteri & Mağaza Oluşturma / Düzenleme State'leri
+  const [showCreateTenantForm, setShowCreateTenantForm] = useState(false);
+  const [newStoreName, setNewStoreName] = useState('');
+  const [newFullName, setNewFullName] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newPlan, setNewPlan] = useState<Tenant['plan']>('professional');
+  const [newMaxXml, setNewMaxXml] = useState<number>(5);
+  const [newMaxProducts, setNewMaxProducts] = useState<number>(25000);
+  const [newLicenseDate, setNewLicenseDate] = useState<string>('2027-12-31');
+  const [editingTenantId, setEditingTenantId] = useState<string | null>(null);
+  const [editPlan, setEditPlan] = useState<Tenant['plan']>('professional');
+  const [editMaxXml, setEditMaxXml] = useState<number>(5);
+  const [editMaxProducts, setEditMaxProducts] = useState<number>(25000);
+  const [editLicenseDate, setEditLicenseDate] = useState<string>('2027-12-31');
 
   const tyExisting = marketplaceAccounts.find((m) => m.marketplace === 'trendyol') || {
     id: 'mkt-ty',
@@ -82,7 +103,7 @@ export default function SettingsAndAdminView({
     marketplace: 'hepsiburada' as const,
     storeName: tenant.name,
     supplierOrMerchantId: '',
-    apiKey: 'kodanka_dev',
+    apiKey: '',
     apiSecret: '',
     isActive: true,
     autoConfirmOrders: true,
@@ -142,7 +163,7 @@ export default function SettingsAndAdminView({
       marketplace: 'hepsiburada' as const,
       storeName: tenant.name,
       supplierOrMerchantId: '',
-      apiKey: 'kodanka_dev',
+      apiKey: '',
       apiSecret: '',
       isActive: true,
       autoConfirmOrders: true,
@@ -220,6 +241,137 @@ export default function SettingsAndAdminView({
             notify(res.message, 'success');
           } else {
             notify(res.message || 'Genel ayarlar kaydedilemedi.', 'error');
+          }
+        } finally {
+          setLoading(false);
+        }
+      }
+    );
+  };
+
+  const handleCreateTenant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (loading) return;
+    await runOperation(
+      {
+        title: 'Yeni Müşteri & Mağaza Oluşturuluyor',
+        description: `"${newStoreName}" mağazası ve yönetici oturumu güvenli şekilde tanımlanıyor...`,
+        mode: 'blocking'
+      },
+      async () => {
+        setLoading(true);
+        try {
+          const res = await apiPost('/api/state', {
+            action: 'admin_create_tenant',
+            storeName: newStoreName.trim(),
+            fullName: newFullName.trim(),
+            email: newEmail.trim().toLowerCase(),
+            phone: newPhone.trim(),
+            password: newPassword,
+            plan: newPlan,
+            maxXmlSources: newMaxXml,
+            maxProducts: newMaxProducts,
+            licenseExpiresAt: `${newLicenseDate}T23:59:59Z`
+          });
+          if (res.ok) {
+            notify(res.message || 'Yeni mağaza oluşturuldu.', 'success');
+            setShowCreateTenantForm(false);
+            setNewStoreName('');
+            setNewFullName('');
+            setNewEmail('');
+            setNewPhone('');
+            setNewPassword('');
+            await onRefresh();
+          } else {
+            notify(res.message || 'Mağaza oluşturulamadı.', 'error');
+          }
+        } finally {
+          setLoading(false);
+        }
+      }
+    );
+  };
+
+  const handleToggleTenantActive = async (target: Tenant) => {
+    if (loading || target.id === tenant.id) return;
+    const nextActive = !target.isActive;
+    const ok = await confirmDialog({
+      title: nextActive ? 'Mağazayı Aktifleştir' : 'Mağazayı Askıya Al',
+      message: nextActive
+        ? `"${target.name}" mağazasını yeniden aktif hale getirmek istiyor musunuz?`
+        : `"${target.name}" mağazasını askıya almak istiyor musunuz? Askıya alınan mağazanın kullanıcıları giriş yapamaz ve otomatik 3 saatlik XML senkronizasyonu durur.`,
+      confirmText: nextActive ? 'Aktifleştir' : 'Askıya Al',
+      variant: nextActive ? 'primary' : 'danger'
+    });
+    if (!ok) return;
+
+    await runOperation(
+      {
+        title: 'Mağaza Durumu Güncelleniyor',
+        description: `"${target.name}" için erişim ve cron durumu güncelleniyor...`,
+        mode: 'blocking'
+      },
+      async () => {
+        setLoading(true);
+        try {
+          const res = await apiPost('/api/state', {
+            action: 'admin_update_tenant',
+            targetTenantId: target.id,
+            updates: { isActive: nextActive }
+          });
+          if (res.ok) {
+            notify(
+              nextActive
+                ? `"${target.name}" aktifleştirildi.`
+                : `"${target.name}" askıya alındı.`,
+              'success'
+            );
+            await onRefresh();
+          } else {
+            notify(res.message || 'Güncelleme başarısız.', 'error');
+          }
+        } finally {
+          setLoading(false);
+        }
+      }
+    );
+  };
+
+  const handleStartEditTenant = (target: Tenant) => {
+    setEditingTenantId(target.id);
+    setEditPlan(target.plan);
+    setEditMaxXml(target.maxXmlSources);
+    setEditMaxProducts(target.maxProducts);
+    setEditLicenseDate((target.licenseExpiresAt || '2027-12-31').slice(0, 10));
+  };
+
+  const handleSaveTenantLimits = async (targetId: string) => {
+    if (loading) return;
+    await runOperation(
+      {
+        title: 'Mağaza Limitleri Güncelleniyor',
+        description: 'Paket, ürün/XML limitleri ve lisans bitiş tarihi kaydediliyor...',
+        mode: 'blocking'
+      },
+      async () => {
+        setLoading(true);
+        try {
+          const res = await apiPost('/api/state', {
+            action: 'admin_update_tenant',
+            targetTenantId: targetId,
+            updates: {
+              plan: editPlan,
+              maxXmlSources: editMaxXml,
+              maxProducts: editMaxProducts,
+              licenseExpiresAt: `${editLicenseDate}T23:59:59Z`
+            }
+          });
+          if (res.ok) {
+            notify(res.message || 'Mağaza limitleri güncellendi.', 'success');
+            setEditingTenantId(null);
+            await onRefresh();
+          } else {
+            notify(res.message || 'Güncelleme başarısız.', 'error');
           }
         } finally {
           setLoading(false);
@@ -627,14 +779,171 @@ export default function SettingsAndAdminView({
             <div>
               <h3 className="text-lg font-extrabold flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-purple-300" />
-                SaaS Çoklu Mağaza & Kullanıcı Yönetimi (Süper Admin)
+                SaaS Çoklu Mağaza & Müşteri Yönetimi (Süper Admin)
               </h3>
               <p className="text-xs text-purple-200 mt-1">
-                Sisteme `/login` sayfasından kayıt olan her yeni kullanıcı kendi izole mağaza alanına
-                sahip olur, kendi XML linklerini ve Trendyol/Hepsiburada API anahtarlarını ekler.
+                Açık kayıt kapalıdır. Tüm yeni müşteri mağazaları ve yönetici hesapları yalnızca bu
+                panelden oluşturulur; her mağaza kendi izole veritabanı alanında çalışır.
               </p>
             </div>
+            <button
+              type="button"
+              onClick={() => setShowCreateTenantForm((v) => !v)}
+              className="px-4 py-2.5 rounded-xl bg-white text-purple-900 hover:bg-purple-50 font-bold text-xs flex items-center gap-2 shadow cursor-pointer"
+            >
+              {showCreateTenantForm ? <X className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
+              {showCreateTenantForm ? 'Formu Kapat' : 'Yeni Müşteri & Mağaza Oluştur'}
+            </button>
           </div>
+
+          {showCreateTenantForm && (
+            <form
+              onSubmit={handleCreateTenant}
+              className="bg-white rounded-2xl border-2 border-purple-200 shadow-sm p-5 space-y-4"
+            >
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h4 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
+                  <UserPlus className="w-4 h-4 text-purple-600" />
+                  Yeni Müşteri Mağazası & Yönetici Hesabı
+                </h4>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Mağaza / Firma Adı *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newStoreName}
+                    onChange={(e) => setNewStoreName(e.target.value)}
+                    placeholder="Örn: ModaButik A.Ş."
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Yetkili Ad Soyad *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newFullName}
+                    onChange={(e) => setNewFullName(e.target.value)}
+                    placeholder="Ad Soyad"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Giriş E-Posta Adresi *
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="musteri@firma.com"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">Telefon</label>
+                  <input
+                    type="tel"
+                    value={newPhone}
+                    onChange={(e) => setNewPhone(e.target.value)}
+                    placeholder="05XX XXX XX XX"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Geçici Giriş Şifresi * (en az 6 karakter)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={6}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Güçlü bir geçici şifre girin"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Lisans Bitiş Tarihi
+                  </label>
+                  <input
+                    type="date"
+                    value={newLicenseDate}
+                    onChange={(e) => setNewLicenseDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">Paket</label>
+                  <select
+                    value={newPlan}
+                    onChange={(e) => setNewPlan(e.target.value as Tenant['plan'])}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+                  >
+                    <option value="free">Free / Standart</option>
+                    <option value="professional">Professional</option>
+                    <option value="enterprise">Enterprise</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Maks. XML Kaynağı
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={newMaxXml}
+                    onChange={(e) => setNewMaxXml(Number(e.target.value) || 5)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Maks. Ürün Limiti
+                  </label>
+                  <input
+                    type="number"
+                    min={100}
+                    max={500000}
+                    value={newMaxProducts}
+                    onChange={(e) => setNewMaxProducts(Number(e.target.value) || 25000)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateTenantForm(false)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  İptal
+                </button>
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="px-5 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-2 cursor-pointer"
+                >
+                  {loading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  Müşteriyi Oluştur
+                </button>
+              </div>
+            </form>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Kayıtlı Mağazalar */}
@@ -645,37 +954,146 @@ export default function SettingsAndAdminView({
               </div>
               <div className="divide-y divide-slate-200">
                 {allTenants.map((t) => (
-                  <div
-                    key={t.id}
-                    className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-bold text-slate-900 text-sm flex flex-wrap items-center gap-2">
-                        {t.name}
-                        {t.id === tenant.id && (
-                          <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">
-                            Aktif Mağaza
+                  <div key={t.id} className="p-4 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 text-sm flex flex-wrap items-center gap-2">
+                          {t.name}
+                          {t.id === tenant.id && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                              Aktif Görüntülenen
+                            </span>
+                          )}
+                          <span
+                            className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                              t.isActive
+                                ? 'bg-blue-50 text-blue-700'
+                                : 'bg-red-100 text-red-700'
+                            }`}
+                          >
+                            {t.isActive ? 'Aktif' : 'Askıda'}
                           </span>
-                        )}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5">
+                          Paket: {t.plan.toUpperCase()} | Limit: {t.maxXmlSources} XML /{' '}
+                          {t.maxProducts.toLocaleString('tr-TR')} Ürün | Lisans:{' '}
+                          {(t.licenseExpiresAt || '').slice(0, 10)}
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-500 mt-0.5">
-                        Paket: {t.plan.toUpperCase()} | Limit: {t.maxXmlSources} XML /{' '}
-                        {t.maxProducts} Ürün
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditTenant(t)}
+                          disabled={loading}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          Limit
+                        </button>
+                        {t.id !== tenant.id && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleTenantActive(t)}
+                              disabled={loading}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                                t.isActive
+                                  ? 'bg-red-50 hover:bg-red-100 text-red-700 border border-red-200'
+                                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
+                              }`}
+                            >
+                              <Power className="w-3.5 h-3.5" />
+                              {t.isActive ? 'Askıya Al' : 'Aktifleştir'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSwitchTenant(t.id)}
+                              disabled={loading}
+                              className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              {loading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <ArrowRightLeft className="w-3.5 h-3.5" />
+                              )}
+                              Mağazaya Geç
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
-                    {t.id !== tenant.id && (
-                      <button
-                        onClick={() => handleSwitchTenant(t.id)}
-                        disabled={loading}
-                        className="w-full sm:w-auto min-h-[40px] px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
-                      >
-                        {loading ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <ArrowRightLeft className="w-3.5 h-3.5" />
-                        )}
-                        {loading ? 'Geçiliyor...' : 'Mağazaya Geç'}
-                      </button>
+
+                    {editingTenantId === t.id && (
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-2 items-end">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                            Paket
+                          </label>
+                          <select
+                            value={editPlan}
+                            onChange={(e) => setEditPlan(e.target.value as Tenant['plan'])}
+                            className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs bg-white"
+                          >
+                            <option value="free">Free / Standart</option>
+                            <option value="professional">Professional</option>
+                            <option value="enterprise">Enterprise</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                            Maks. XML
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={editMaxXml}
+                            onChange={(e) => setEditMaxXml(Number(e.target.value) || 1)}
+                            className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                            Maks. Ürün
+                          </label>
+                          <input
+                            type="number"
+                            min={100}
+                            max={500000}
+                            value={editMaxProducts}
+                            onChange={(e) => setEditMaxProducts(Number(e.target.value) || 1000)}
+                            className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                            Lisans Bitiş
+                          </label>
+                          <input
+                            type="date"
+                            value={editLicenseDate}
+                            onChange={(e) => setEditLicenseDate(e.target.value)}
+                            className="w-full px-2 py-1.5 rounded border border-slate-300 text-xs"
+                          />
+                        </div>
+                        <div className="col-span-2 sm:col-span-4 flex justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setEditingTenantId(null)}
+                            className="px-3 py-1 rounded border border-slate-300 text-xs font-semibold text-slate-600 cursor-pointer"
+                          >
+                            Vazgeç
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSaveTenantLimits(t.id)}
+                            disabled={loading}
+                            className="px-3 py-1 rounded bg-purple-600 text-white text-xs font-bold cursor-pointer"
+                          >
+                            Kaydet
+                          </button>
+                        </div>
+                      </div>
                     )}
                   </div>
                 ))}
@@ -694,7 +1112,7 @@ export default function SettingsAndAdminView({
                     <div>
                       <div className="font-bold text-slate-900 text-sm">{u.fullName}</div>
                       <div className="text-xs text-slate-500">
-                        {u.email} • {u.phone}
+                        {u.email} {u.phone ? `• ${u.phone}` : ''}
                       </div>
                     </div>
                     <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-bold uppercase">

@@ -2,16 +2,12 @@
 
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { CheckCircle2, Eye, EyeOff, Loader2, Lock, Mail, Phone, ShieldCheck, Store, User } from 'lucide-react';
+import { CheckCircle2, Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react';
 
 export default function LoginPage() {
   const router = useRouter();
-  const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [email, setEmail] = useState('zekihamdicinarr@gmail.com');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [storeName, setStoreName] = useState('');
-  const [fullName, setFullName] = useState('');
-  const [phone, setPhone] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingStage, setLoadingStage] = useState('');
@@ -31,22 +27,14 @@ export default function LoginPage() {
     e.preventDefault();
     if (loading) return;
     setLoading(true);
-    setLoadingStage(
-      mode === 'login'
-        ? 'Kimlik bilgileri doğrulanıyor ve oturum açılıyor...'
-        : 'Yeni mağaza alanınız ve yönetici hesabınız oluşturuluyor...'
-    );
+    setLoadingStage('Kimlik bilgileri doğrulanıyor ve oturum açılıyor...');
     setError('');
     let redirected = false;
     try {
       const res = await fetch('/api/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          mode === 'login'
-            ? { action: 'login', email, password }
-            : { action: 'register', storeName, fullName, email, phone, password }
-        )
+        body: JSON.stringify({ action: 'login', email: email.trim(), password })
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -69,7 +57,7 @@ export default function LoginPage() {
 
   return (
     <div className="min-h-[100dvh] pt-safe pb-safe grid grid-cols-1 lg:grid-cols-12 bg-slate-950 text-white">
-      {/* Sol Tanıtım Alanı (Mobilde Formun Altında, Masaüstünde Solda) */}
+      {/* Sol Tanıtım Alanı */}
       <div className="order-2 lg:order-1 lg:col-span-5 bg-gradient-to-br from-indigo-950 via-slate-900 to-slate-950 p-6 sm:p-8 lg:p-12 flex flex-col justify-between border-t lg:border-t-0 lg:border-r border-slate-800">
         <div>
           <div className="hidden lg:flex items-center gap-3 mb-10">
@@ -79,37 +67,37 @@ export default function LoginPage() {
             <div>
               <span className="text-2xl font-bold tracking-tight">Sopyo</span>
               <span className="ml-2 text-xs px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                Multi-Tenant Cloud
+                Enterprise Cloud
               </span>
             </div>
           </div>
 
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-medium mb-4 lg:mb-6">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            Sınırsız XML & Anlık Çapraz Stok Senkronizasyonu
+            Otomatik XML & Çapraz Stok Senkronizasyonu
           </div>
 
           <h2 className="text-xl sm:text-2xl lg:text-3xl font-bold leading-tight mb-5 lg:mb-6">
-            XML Kaynaklarını Trendyol ve Hepsiburada ile Tek Merkezden Eşitle.
+            XML Kaynaklarını Trendyol ve Hepsiburada ile Tek Merkezden Yönet.
           </h2>
 
           <ul className="space-y-3.5 lg:space-y-4 text-slate-300 text-sm">
             <li className="flex items-start gap-3">
               <CheckCircle2 className="w-5 h-5 text-indigo-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Sınırsız XML & Ürün Aktarımı:</strong> 100 ürün veya 24 saat bekleme sınırı olmadan Ticimax ve özel XML kaynaklarını anında çekin.
+                <strong>Otomatik XML & Ürün Aktarımı:</strong> Ticimax, IdeaSoft ve özel XML kaynaklarını 3 saatte bir dakik senkronize edin.
               </span>
             </li>
             <li className="flex items-start gap-3">
               <CheckCircle2 className="w-5 h-5 text-indigo-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Otomatik Çapraz Stok Düşme:</strong> Trendyol&apos;dan sipariş geldiği anda Hepsiburada stoğunuz (veya tersi) otomatik düşer; rezerve stok korunur.
+                <strong>Çapraz Sipariş Stok Koruması:</strong> Trendyol&apos;dan sipariş geldiğinde Hepsiburada stoğunuz (veya tersi) otomatik düşer.
               </span>
             </li>
             <li className="flex items-start gap-3">
               <CheckCircle2 className="w-5 h-5 text-indigo-400 shrink-0 mt-0.5" />
               <span>
-                <strong>Çok Kullanıcılı (SaaS) Mağaza Yapısı:</strong> Her kullanıcı kendi mağazasını açıp kendi Trendyol/Hepsiburada API ve XML linklerini güvenle yönetebilir.
+                <strong>İzole Kurumsal Mağaza Alanı:</strong> Her mağaza kendi şifreli Trendyol/Hepsiburada API ve XML yapılandırmasını güvenle yönetir.
               </span>
             </li>
           </ul>
@@ -133,17 +121,16 @@ export default function LoginPage() {
         </div>
       </div>
 
-      {/* Sağ Form Alanı (Mobilde İlk Sırada Görünür) */}
+      {/* Sağ Giriş Formu */}
       <div className="order-1 lg:order-2 lg:col-span-7 bg-white text-slate-900 flex flex-col items-center justify-center p-5 sm:p-10 lg:p-12">
         <div className="w-full max-w-md">
-          {/* Mobil Üst Marka Şeridi */}
           <div className="flex lg:hidden items-center gap-2.5 mb-6 pb-4 border-b border-slate-100">
             <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 flex items-center justify-center text-white font-black text-lg shadow">
               S
             </div>
             <div>
               <div className="font-extrabold text-slate-900 text-base leading-none">
-                SOPYO <span className="text-blue-600 text-xs">PRO</span>
+                SOPYO <span className="text-blue-600 text-xs">ENTERPRISE</span>
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
                 Trendyol & Hepsiburada XML Paneli
@@ -151,50 +138,11 @@ export default function LoginPage() {
             </div>
           </div>
 
-          <div className="flex items-center justify-between mb-6 sm:mb-8">
-            <div>
-              <h1 className="text-2xl font-bold text-slate-900">
-                {mode === 'login' ? 'Tekrar hoş geldin' : 'Yeni Mağaza Hesabı Oluştur'}
-              </h1>
-              <p className="text-sm text-slate-500 mt-1">
-                {mode === 'login'
-                  ? 'Mağaza yönetim paneline erişmek için giriş yapın.'
-                  : 'Kendi XML ve Trendyol/Hepsiburada API bilgilerinizle hemen başlayın.'}
-              </p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl mb-6">
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => {
-                setMode('login');
-                setError('');
-              }}
-              className={`py-2.5 text-sm font-semibold rounded-lg transition disabled:opacity-50 ${
-                mode === 'login'
-                  ? 'bg-white text-indigo-600 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Giriş Yap
-            </button>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => {
-                setMode('register');
-                setError('');
-              }}
-              className={`py-2.5 text-sm font-semibold rounded-lg transition disabled:opacity-50 ${
-                mode === 'register'
-                  ? 'bg-white text-indigo-600 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Ücretsiz Kayıt Ol
-            </button>
+          <div className="mb-7">
+            <h1 className="text-2xl font-bold text-slate-900">Mağaza Paneli Girişi</h1>
+            <p className="text-sm text-slate-500 mt-1">
+              Yetkili e-posta adresiniz ve şifreniz ile oturum açın.
+            </p>
           </div>
 
           {error && (
@@ -204,61 +152,6 @@ export default function LoginPage() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {mode === 'register' && (
-              <>
-                <div>
-                  <label className="block text-xs font-semibold uppercase text-slate-600 mb-1.5">
-                    Mağaza / Firma Adı *
-                  </label>
-                  <div className="relative">
-                    <Store className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                    <input
-                      type="text"
-                      required
-                      value={storeName}
-                      onChange={(e) => setStoreName(e.target.value)}
-                      placeholder="Örn: LuneRose / ModaButik"
-                      className="w-full pl-10 pr-4 py-2.5 rounded-lg border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold uppercase text-slate-600 mb-1.5">
-                      Ad Soyad *
-                    </label>
-                    <div className="relative">
-                      <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="text"
-                        required
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        placeholder="Adınız Soyadınız"
-                        className="w-full pl-10 pr-3 py-2.5 rounded-lg border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold uppercase text-slate-600 mb-1.5">
-                      Telefon
-                    </label>
-                    <div className="relative">
-                      <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
-                      <input
-                        type="tel"
-                        value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
-                        placeholder="05XX XXX XX XX"
-                        className="w-full pl-10 pr-3 py-2.5 rounded-lg border border-slate-300 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </>
-            )}
-
             <div>
               <label className="block text-xs font-semibold uppercase text-slate-600 mb-1.5">
                 E-Posta Adresi *
@@ -268,6 +161,7 @@ export default function LoginPage() {
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="ornek@magaza.com"
@@ -287,6 +181,7 @@ export default function LoginPage() {
                 <input
                   type={showPass ? 'text' : 'password'}
                   required
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
@@ -295,6 +190,7 @@ export default function LoginPage() {
                 <button
                   type="button"
                   onClick={() => setShowPass(!showPass)}
+                  aria-label={showPass ? 'Şifreyi gizle' : 'Şifreyi göster'}
                   className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600"
                 >
                   {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -308,13 +204,13 @@ export default function LoginPage() {
               className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-semibold text-sm shadow-md shadow-indigo-600/20 transition cursor-pointer flex items-center justify-center gap-2"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
-              {loading
-                ? 'İşleniyor...'
-                : mode === 'login'
-                ? 'Giriş Yap'
-                : 'Mağazamı Oluştur ve Başla'}
+              {loading ? 'İşleniyor...' : 'Giriş Yap'}
             </button>
           </form>
+
+          <p className="mt-6 text-xs text-slate-500 text-center">
+            Yeni mağaza hesapları yalnızca sistem yöneticisi tarafından tanımlanır.
+          </p>
 
           {loading && (
             <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4">
@@ -322,25 +218,8 @@ export default function LoginPage() {
                 <div className="w-12 h-12 mx-auto rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
                   <Loader2 className="w-6 h-6 animate-spin" />
                 </div>
-                <div className="text-base font-extrabold text-slate-900">
-                  {mode === 'login' ? 'Giriş Yapılıyor' : 'Mağazanız Oluşturuluyor'}
-                </div>
+                <div className="text-base font-extrabold text-slate-900">Giriş Yapılıyor</div>
                 <p className="text-xs text-slate-600 leading-relaxed">{loadingStage}</p>
-              </div>
-            </div>
-          )}
-
-          {mode === 'login' && (
-            <div className="mt-6 p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1.5">
-              <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                <ShieldCheck className="w-4 h-4 text-indigo-600" />
-                Hazır Tanımlı Ana Hesap (LuneRose - Süper Admin)
-              </div>
-              <div>
-                <strong>E-posta:</strong> zekihamdicinarr@gmail.com
-              </div>
-              <div className="text-slate-500 pt-1">
-                * Yeni bir kişi/mağaza eklemek için üstteki <strong>Ücretsiz Kayıt Ol</strong> sekmesini veya panel içindeki <strong>Süper Admin</strong> menüsünü kullanabilirsiniz.
               </div>
             </div>
           )}

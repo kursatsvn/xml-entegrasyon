@@ -403,6 +403,99 @@ export async function reconcileMarketplaceStaleOnSaleInventory(params: {
   }
 }
 
+/**
+ * Trendyol canlı satıcı sevkiyat & iade adreslerini çeker.
+ */
+export async function fetchTrendyolSellerAddresses(account: MarketplaceAccount): Promise<{
+  shipmentAddressId?: string;
+  shipmentAddressText?: string;
+  returningAddressId?: string;
+  returningAddressText?: string;
+}> {
+  if (
+    account.marketplace !== 'trendyol' ||
+    !account.supplierOrMerchantId ||
+    !account.apiKey ||
+    !account.apiSecret
+  ) {
+    return {};
+  }
+  try {
+    const url = `https://apigw.trendyol.com/integration/sellers/${encodeURIComponent(account.supplierOrMerchantId)}/addresses`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: getTrendyolAuthHeaders(account),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) return {};
+    const data = await res.json().catch(() => null);
+    if (!data) return {};
+    const list: any[] = Array.isArray(data?.supplierAddresses)
+      ? data.supplierAddresses
+      : Array.isArray(data)
+        ? data
+        : [];
+
+    const defaultShip =
+      list.find((a) => a.addressType === 'Shipment' && a.isDefault) ||
+      list.find((a) => a.addressType === 'Shipment') ||
+      list.find((a) => a.isDefault) ||
+      list[0];
+    const defaultRet =
+      list.find((a) => a.addressType === 'Returning' && a.isDefault) ||
+      list.find((a) => a.addressType === 'Returning') ||
+      defaultShip;
+
+    return {
+      shipmentAddressId: defaultShip?.id ? String(defaultShip.id) : undefined,
+      shipmentAddressText: defaultShip?.fullAddress || defaultShip?.address || undefined,
+      returningAddressId: defaultRet?.id ? String(defaultRet.id) : undefined,
+      returningAddressText: defaultRet?.fullAddress || defaultRet?.address || undefined
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Trendyol marka adına göre canlı marka ID çözümlemesi (/integration/product/brands/by-name)
+ */
+export async function lookupTrendyolBrandByName(
+  account: MarketplaceAccount,
+  brandName: string
+): Promise<{ id: number; name: string } | null> {
+  const cleanName = (brandName || '').trim();
+  if (!cleanName || !account.apiKey || !account.apiSecret) return null;
+
+  try {
+    const url = `https://apigw.trendyol.com/integration/product/brands/by-name?name=${encodeURIComponent(cleanName)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: getTrendyolAuthHeaders(account),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data) return null;
+    const list: any[] = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.brands)
+        ? data.brands
+        : [];
+    if (list.length === 0) return null;
+
+    const lower = cleanName.toLocaleLowerCase('tr-TR');
+    const exact =
+      list.find((b) => String(b?.name || '').trim().toLocaleLowerCase('tr-TR') === lower) ||
+      list[0];
+    const id = Number(exact?.id || 0);
+    if (id <= 0) return null;
+    return { id, name: String(exact?.name || cleanName) };
+  } catch {
+    return null;
+  }
+}
+
 export async function publishProductsToMarketplace(params: {
   account: MarketplaceAccount;
   products: Product[];
@@ -440,6 +533,37 @@ export async function publishProductsToMarketplace(params: {
 
   const validItems: any[] = [];
   const barcodeToProductMap = new Map<string, { id: string; stockCode: string; title: string }>();
+
+  // Dinamik Trendyol sevkiyat/iade adresi çözümleme (başka kiracının sabit ID'si asla kullanılmaz)
+  let resolvedShipmentAddressId = Number(account.shipmentAddressId) || 0;
+  let resolvedReturningAddressId = Number(account.returningAddressId) || 0;
+  if (resolvedShipmentAddressId <= 0 || resolvedReturningAddressId <= 0) {
+    const liveAddr = await fetchTrendyolSellerAddresses(account);
+    if (resolvedShipmentAddressId <= 0 && liveAddr.shipmentAddressId) {
+      resolvedShipmentAddressId = Number(liveAddr.shipmentAddressId) || 0;
+    }
+    if (resolvedReturningAddressId <= 0 && liveAddr.returningAddressId) {
+      resolvedReturningAddressId = Number(liveAddr.returningAddressId) || 0;
+    }
+  }
+  if (resolvedShipmentAddressId <= 0 || resolvedReturningAddressId <= 0) {
+    return {
+      remoteBatchId: `TRENDYOL-NO-ADDR-${Date.now()}`,
+      attemptedCount: products.length,
+      successCount: 0,
+      errorCount: products.length,
+      syncedProductIds: [],
+      errors: products.slice(0, 10).map((p) => ({
+        stockCode: p.stockCode,
+        title: p.title,
+        marketplace: marketplaceLabel,
+        message:
+          'Trendyol Sevkiyat/İade Adres ID bulunamadı. Lütfen Ayarlar > Trendyol API ekranından adres bilgilerinizi kaydedin.'
+      }))
+    };
+  }
+
+  const liveBrandCache = new Map<string, { id: number; name: string } | null>();
 
   for (const prod of products) {
     const cat = catMap.get(prod.categoryName);
@@ -497,7 +621,32 @@ export async function publishProductsToMarketplace(params: {
         ? rawCatId
         : autoMatchCategory(prod.categoryName, cat?.xmlCategoryTree || prod.categoryName).trendyolId;
 
-    const resolvedBrandId = resolveTrendyolBrandId(prod.brandName, brand?.trendyolBrandId);
+    let resolvedBrandId = resolveTrendyolBrandId(prod.brandName, brand?.trendyolBrandId);
+    if (resolvedBrandId <= 0 && prod.brandName) {
+      const cacheKey = prod.brandName.trim().toLocaleLowerCase('tr-TR');
+      if (liveBrandCache.has(cacheKey)) {
+        const cached = liveBrandCache.get(cacheKey);
+        resolvedBrandId = cached?.id || 0;
+      } else {
+        const lookedUp = await lookupTrendyolBrandByName(account, prod.brandName);
+        liveBrandCache.set(cacheKey, lookedUp);
+        resolvedBrandId = lookedUp?.id || 0;
+        if (lookedUp && brand) {
+          brand.trendyolBrandId = lookedUp.id;
+          brand.trendyolBrandName = lookedUp.name;
+          brand.isMapped = true;
+        }
+      }
+    }
+    if (resolvedBrandId <= 0) {
+      errors.push({
+        stockCode: prod.stockCode,
+        title: prod.title,
+        marketplace: marketplaceLabel,
+        message: `Marka Trendyol'da eşleşmedi ("${prod.brandName || 'Boş'}"). Lütfen Markalar ekranından Trendyol Marka ID eşleştirin.`
+      });
+      continue;
+    }
     const baseCategoryAttrs =
       TRENDYOL_CATEGORY_REQUIRED_ATTRS[leafCategoryId] || TRENDYOL_CATEGORY_REQUIRED_ATTRS[3103];
 
@@ -564,8 +713,8 @@ export async function publishProductsToMarketplace(params: {
         salePrice: resolvedSalePrice,
         vatRate: validVatRate,
         cargoCompanyId: Number(account.shipmentProviderId) || 7,
-        shipmentAddressId: Number(account.shipmentAddressId) || 7853340,
-        returningAddressId: Number(account.returningAddressId) || 7853341,
+        shipmentAddressId: resolvedShipmentAddressId,
+        returningAddressId: resolvedReturningAddressId,
         images: prod.images
           .filter((url) => Boolean(url && url.startsWith('http')))
           .slice(0, 8)

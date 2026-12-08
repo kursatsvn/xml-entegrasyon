@@ -460,6 +460,19 @@ const ResolveHepsiburadaClaimSchema = z.object({
   merchantStatement: z.string().max(1000).optional()
 });
 
+const AdminCreateTenantSchema = z.object({
+  action: z.literal('admin_create_tenant'),
+  storeName: z.string().trim().min(2, 'Mağaza adı en az 2 karakter olmalıdır.').max(150),
+  fullName: z.string().trim().min(2, 'Yetkili ad soyad zorunludur.').max(150),
+  email: z.string().trim().toLowerCase().email('Geçerli bir e-posta adresi giriniz.').max(180),
+  phone: z.string().trim().max(40).optional().default(''),
+  password: z.string().min(6, 'Geçici şifre en az 6 karakter olmalıdır.').max(128),
+  plan: z.enum(['free', 'professional', 'enterprise']).optional().default('professional'),
+  maxXmlSources: z.coerce.number().int().min(1).max(100).optional().default(5),
+  maxProducts: z.coerce.number().int().min(100).max(500000).optional().default(25000),
+  licenseExpiresAt: z.string().trim().max(60).optional()
+});
+
 const FetchHepsiburadaCargoLabelSchema = z.object({
   action: z.literal('fetch_hepsiburada_cargo_label'),
   packageNumber: z.string().trim().min(1, 'Paket numarası zorunludur.').max(120)
@@ -488,6 +501,7 @@ export const StateActionSchema = z.discriminatedUnion('action', [
   ArchiveLiveTrendyolSchema,
   DeleteLiveTrendyolSchema,
   AdminUpdateTenantSchema,
+  AdminCreateTenantSchema,
   RunAiComplianceScanSchema,
   SearchHepsiburadaCategoriesSchema,
   FetchHepsiburadaCategoryAttributesSchema,

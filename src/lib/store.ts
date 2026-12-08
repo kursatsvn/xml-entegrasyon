@@ -19,6 +19,23 @@ import {
 } from '@/types/sopyo';
 import { createSupabaseServerClient, getSupabaseEnv, isSupabaseConfigured } from '@/lib/supabase';
 import { createDefaultGeneralSettings, mergeTenantGeneralSettings } from '@/lib/general-settings';
+import { decryptSecret, encryptSecret } from '@/lib/crypto-secrets';
+
+function decryptMarketplaceAccounts(accounts: MarketplaceAccount[] | undefined): MarketplaceAccount[] {
+  if (!Array.isArray(accounts)) return [];
+  return accounts.map((acc) => ({
+    ...acc,
+    apiSecret: decryptSecret(acc.apiSecret)
+  }));
+}
+
+function encryptMarketplaceAccounts(accounts: MarketplaceAccount[] | undefined): MarketplaceAccount[] {
+  if (!Array.isArray(accounts)) return [];
+  return accounts.map((acc) => ({
+    ...acc,
+    apiSecret: encryptSecret(acc.apiSecret)
+  }));
+}
 
 export interface DatabaseState {
   tenants: Tenant[];
@@ -1202,7 +1219,7 @@ export async function readDbAsync(options?: { skipProducts?: boolean }): Promise
   const baseState: DatabaseState = {
     tenants: meta.tenants || [],
     users: meta.users || [],
-    marketplaceAccounts: meta.marketplaceAccounts || [],
+    marketplaceAccounts: decryptMarketplaceAccounts(meta.marketplaceAccounts),
     xmlSources: meta.xmlSources || [],
     xmlReports: meta.xmlReports || [],
     products: [],
@@ -1294,30 +1311,62 @@ export async function writeDbAsync(
   }
 
   if (!options?.skipMeta) {
-    const metaPayload = {
-      tenants: state.tenants,
-      users: state.users,
-      marketplaceAccounts: state.marketplaceAccounts,
-      xmlSources: state.xmlSources,
-      xmlReports: state.xmlReports.slice(0, 50),
-      categories: state.categories,
-      brands: state.brands,
-      variantGroups: state.variantGroups,
-      tags: state.tags,
-      syncBatches: state.syncBatches.slice(0, 50),
-      priceRobotItems: state.priceRobotItems,
-      orders: state.orders,
-      claims: state.claims,
-      operationLogs: state.operationLogs.slice(0, 150)
-    };
+    if (options?.tenantId) {
+      const tid = options.tenantId;
+      const tenantMetaPayload = {
+        tenants: state.tenants.filter((t) => t.id === tid),
+        users: state.users.filter((u) => u.tenantId === tid),
+        marketplaceAccounts: encryptMarketplaceAccounts(
+          state.marketplaceAccounts.filter((m) => m.tenantId === tid)
+        ),
+        xmlSources: state.xmlSources.filter((x) => x.tenantId === tid),
+        xmlReports: state.xmlReports.filter((r) => r.tenantId === tid).slice(0, 50),
+        categories: state.categories.filter((c) => c.tenantId === tid),
+        brands: state.brands.filter((b) => b.tenantId === tid),
+        variantGroups: state.variantGroups.filter((v) => v.tenantId === tid),
+        tags: state.tags.filter((t) => t.tenantId === tid),
+        syncBatches: state.syncBatches.filter((b) => b.tenantId === tid).slice(0, 50),
+        priceRobotItems: state.priceRobotItems.filter((p) => p.tenantId === tid),
+        orders: state.orders.filter((o) => o.tenantId === tid),
+        claims: state.claims.filter((c) => c.tenantId === tid),
+        operationLogs: state.operationLogs.filter((l) => l.tenantId === tid).slice(0, 150)
+      };
 
-    const { error: metaError } = await supabase.rpc('sopyo_save_meta_state', {
-      p_secret: serverSecret,
-      p_payload: metaPayload
-    });
+      const { error: tenantMetaError } = await supabase.rpc('sopyo_save_tenant_meta_state', {
+        p_secret: serverSecret,
+        p_tenant_id: tid,
+        p_payload: tenantMetaPayload
+      });
 
-    if (metaError) {
-      throw new Error(`Supabase meta kayıt hatası: ${metaError.message}`);
+      if (tenantMetaError) {
+        throw new Error(`Supabase kiracı meta kayıt hatası: ${tenantMetaError.message}`);
+      }
+    } else {
+      const metaPayload = {
+        tenants: state.tenants,
+        users: state.users,
+        marketplaceAccounts: encryptMarketplaceAccounts(state.marketplaceAccounts),
+        xmlSources: state.xmlSources,
+        xmlReports: state.xmlReports.slice(0, 50),
+        categories: state.categories,
+        brands: state.brands,
+        variantGroups: state.variantGroups,
+        tags: state.tags,
+        syncBatches: state.syncBatches.slice(0, 50),
+        priceRobotItems: state.priceRobotItems,
+        orders: state.orders,
+        claims: state.claims,
+        operationLogs: state.operationLogs.slice(0, 150)
+      };
+
+      const { error: metaError } = await supabase.rpc('sopyo_save_meta_state', {
+        p_secret: serverSecret,
+        p_payload: metaPayload
+      });
+
+      if (metaError) {
+        throw new Error(`Supabase meta kayıt hatası: ${metaError.message}`);
+      }
     }
   }
 
@@ -1328,11 +1377,14 @@ export async function writeDbAsync(
   const onlyIdsSet = Array.isArray(options?.onlyProductIds)
     ? new Set(options.onlyProductIds)
     : null;
+  const scopedProducts = options?.tenantId
+    ? state.products.filter((p) => p.tenantId === options.tenantId)
+    : state.products;
   const targetProducts = onlyIdsSet
     ? onlyIdsSet.size === 0
       ? []
-      : state.products.filter((p) => onlyIdsSet.has(p.id))
-    : state.products;
+      : scopedProducts.filter((p) => onlyIdsSet.has(p.id))
+    : scopedProducts;
 
   const WRITE_CHUNK = 200;
   const WRITE_CONCURRENCY = 4;
@@ -1370,6 +1422,173 @@ export async function writeDbAsync(
       throw new Error(`Supabase silinen ürün güncelleme hatası: ${delErr.message}`);
     }
   }
+}
+
+export async function listTenantsAndUsersAsync(): Promise<{
+  tenants: Tenant[];
+  users: UserProfile[];
+  tenantStats: Record<string, { productCount: number; xmlSourceCount: number }>;
+}> {
+  if (!isSupabaseConfigured()) {
+    const db = readDb();
+    const tenantStats: Record<string, { productCount: number; xmlSourceCount: number }> = {};
+    for (const t of db.tenants) {
+      tenantStats[t.id] = {
+        productCount: db.products.filter((p) => p.tenantId === t.id).length,
+        xmlSourceCount: db.xmlSources.filter((x) => x.tenantId === t.id).length
+      };
+    }
+    return { tenants: db.tenants, users: db.users, tenantStats };
+  }
+
+  const supabase = createSupabaseServerClient();
+  const { serverSecret } = getSupabaseEnv();
+  if (!supabase || !serverSecret) {
+    throw new Error('Supabase istemcisi veya sunucu gizli anahtarı başlatılamadı.');
+  }
+
+  const { data, error } = await supabase.rpc('sopyo_list_tenants_and_users', {
+    p_secret: serverSecret
+  });
+
+  if (error) {
+    throw new Error(`Supabase kiracı listesi okuma hatası: ${error.message}`);
+  }
+
+  if (!data || !Array.isArray(data.tenants) || data.tenants.length === 0) {
+    const seed = readDb();
+    return { tenants: seed.tenants, users: seed.users, tenantStats: {} };
+  }
+
+  return {
+    tenants: data.tenants || [],
+    users: data.users || [],
+    tenantStats: data.tenantStats || {}
+  };
+}
+
+export async function readTenantDbAsync(
+  tenantId: string,
+  options?: { skipProducts?: boolean }
+): Promise<DatabaseState> {
+  if (!isSupabaseConfigured()) {
+    const db = readDb();
+    return {
+      tenants: db.tenants.filter((t) => t.id === tenantId),
+      users: db.users.filter((u) => u.tenantId === tenantId),
+      marketplaceAccounts: decryptMarketplaceAccounts(
+        db.marketplaceAccounts.filter((m) => m.tenantId === tenantId)
+      ),
+      xmlSources: db.xmlSources.filter((x) => x.tenantId === tenantId),
+      xmlReports: db.xmlReports.filter((r) => r.tenantId === tenantId),
+      products: options?.skipProducts ? [] : db.products.filter((p) => p.tenantId === tenantId),
+      categories: db.categories.filter((c) => c.tenantId === tenantId),
+      brands: db.brands.filter((b) => b.tenantId === tenantId),
+      variantGroups: db.variantGroups.filter((v) => v.tenantId === tenantId),
+      tags: db.tags.filter((t) => t.tenantId === tenantId),
+      syncBatches: db.syncBatches.filter((b) => b.tenantId === tenantId),
+      priceRobotItems: db.priceRobotItems.filter((p) => p.tenantId === tenantId),
+      orders: db.orders.filter((o) => o.tenantId === tenantId),
+      claims: db.claims.filter((c) => c.tenantId === tenantId),
+      operationLogs: db.operationLogs.filter((l) => l.tenantId === tenantId)
+    };
+  }
+
+  const supabase = createSupabaseServerClient();
+  const { serverSecret } = getSupabaseEnv();
+  if (!supabase || !serverSecret) {
+    throw new Error('Supabase istemcisi veya sunucu gizli anahtarı başlatılamadı.');
+  }
+
+  const { data: meta, error: metaError } = await supabase.rpc('sopyo_get_tenant_state', {
+    p_secret: serverSecret,
+    p_tenant_id: tenantId
+  });
+
+  if (metaError) {
+    throw new Error(`Supabase kiracı meta okuma hatası: ${metaError.message}`);
+  }
+
+  const baseState: DatabaseState = {
+    tenants: meta?.tenants || [],
+    users: meta?.users || [],
+    marketplaceAccounts: decryptMarketplaceAccounts(meta?.marketplaceAccounts),
+    xmlSources: meta?.xmlSources || [],
+    xmlReports: meta?.xmlReports || [],
+    products: [],
+    categories: meta?.categories || [],
+    brands: meta?.brands || [],
+    variantGroups: meta?.variantGroups || [],
+    tags: meta?.tags || [],
+    syncBatches: meta?.syncBatches || [],
+    priceRobotItems: meta?.priceRobotItems || [],
+    orders: meta?.orders || [],
+    claims: meta?.claims || [],
+    operationLogs: meta?.operationLogs || []
+  };
+
+  if (options?.skipProducts) {
+    return baseState;
+  }
+
+  const CHUNK_SIZE = 450;
+  const { data: firstChunk, error: prodError } = await supabase.rpc('sopyo_get_tenant_products_chunk', {
+    p_secret: serverSecret,
+    p_tenant_id: tenantId,
+    p_offset: 0,
+    p_limit: CHUNK_SIZE
+  });
+
+  if (prodError || !firstChunk) {
+    throw new Error(prodError?.message || 'Supabase kiracı ürün okuma hatası');
+  }
+
+  const totalProducts = Number(firstChunk.total || 0);
+  const allProducts: Product[] = Array.isArray(firstChunk.items) ? [...firstChunk.items] : [];
+
+  if (totalProducts > CHUNK_SIZE) {
+    const offsets: number[] = [];
+    for (let off = CHUNK_SIZE; off < totalProducts; off += CHUNK_SIZE) {
+      offsets.push(off);
+    }
+    const chunkResults = await Promise.all(
+      offsets.map((off) =>
+        supabase.rpc('sopyo_get_tenant_products_chunk', {
+          p_secret: serverSecret,
+          p_tenant_id: tenantId,
+          p_offset: off,
+          p_limit: CHUNK_SIZE
+        })
+      )
+    );
+    for (const res of chunkResults) {
+      if (res.error) {
+        throw new Error(`Supabase kiracı ürün parçası okuma hatası: ${res.error.message}`);
+      }
+      if (res.data && Array.isArray(res.data.items)) {
+        allProducts.push(...res.data.items);
+      }
+    }
+  }
+
+  baseState.products = allProducts;
+  return baseState;
+}
+
+export async function writeTenantDbAsync(
+  tenantId: string,
+  state: DatabaseState,
+  options?: {
+    skipProducts?: boolean;
+    skipMeta?: boolean;
+    onlyProductIds?: string[];
+    syncDeletedProducts?: boolean;
+  }
+): Promise<void> {
+  return writeDbAsync(state, {
+    ...options,
+    tenantId
+  });
 }
 
 export function getTenantData(tenantId: string, sourceDb?: DatabaseState) {
