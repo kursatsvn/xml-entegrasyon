@@ -1,6 +1,6 @@
 # FAZ 12 — Resmi API Otonom Buybox Takibi ve Akıllı Yukarı/Aşağı Fiyatlama (MVP) Planı
 
-> **Durum:** Planlandı *(Uygulama Sırası: Faz 10A $\rightarrow$ Faz 10B $\rightarrow$ Faz 11 $\rightarrow$ **Faz 12**)*  
+> **Durum:** **Tamamlandı (08.12.2026)** *(Migration `0012_repricing_rules_and_events` canlı Supabase'e uygulandı; HB `variants[].buyboxOrders` 10-SKU düzeltmesi, TY `buybox-information`, `repricing-engine.ts` Smart Up-Repricing durum makinesi, `repricing-runner.ts` ve `/api/repricing/run` tamamlandı).*
 > **Tahmini Geliştirme Süresi:** 5 – 6 İş Günü  
 > **Ek Sunucu / Proxy Maliyeti:** `0 USD / ay` *(Mevcut Supabase `pg_cron + pg_net` kiracı bazlı fan-out + Vercel Serverless üzerinde çalışır; Hetzner/BullMQ veya paket sınırı yoktur)*  
 > **Ana Referans Rapor:** [REKABET_ROBOTU_VE_FIYAT_ZEKASI_ARASTIRMA_RAPORU.md](./REKABET_ROBOTU_VE_FIYAT_ZEKASI_ARASTIRMA_RAPORU.md)  

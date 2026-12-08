@@ -1298,25 +1298,57 @@ export async function approveHepsiburadaPreMatch(params: {
 /**
  * 9. Canlı Hepsiburada Buybox Sıralaması ve Kazanan Fiyat Sorgulama
  */
+export interface HepsiburadaBuyboxOffer {
+  rank: number;
+  merchantName: string;
+  price: number;
+  originalPrice: number;
+  dispatchTime?: number;
+  merchantRating?: number;
+}
+
+export interface HepsiburadaBuyboxSkuResult {
+  sku: string;
+  rank: number;
+  winningPrice: number;
+  secondSellerPrice: number | null;
+  thirdSellerPrice: number | null;
+  hasMultipleSellers: boolean;
+  merchantName?: string;
+  competitorRating?: number;
+  competitorDispatchDays?: number;
+  competitorHasDiscount: boolean;
+  offers: HepsiburadaBuyboxOffer[];
+}
+
 export async function fetchHepsiburadaBuyboxOrders(params: {
   account: MarketplaceAccount;
   hbSkus: string[];
+  myStoreName?: string;
 }): Promise<{
   ok: boolean;
-  orders: { sku: string; rank: number; winningPrice: number; merchantName?: string }[];
+  orders: HepsiburadaBuyboxSkuResult[];
   message?: string;
 }> {
-  const { account, hbSkus } = params;
+  const { account, hbSkus, myStoreName } = params;
   const merchantId = (account.supplierOrMerchantId || '').trim();
-  const unique = Array.from(new Set(hbSkus.map((s) => s.trim()).filter(Boolean)));
-  if (unique.length === 0) {
+  const storeNameLower = (myStoreName || account.storeName || '').trim().toLocaleLowerCase('tr-TR');
+  const unique = Array.from(
+    new Set(
+      hbSkus
+        .map((s) => s.trim())
+        .filter((s) => /^HB[A-Z0-9]+$/i.test(s))
+    )
+  );
+  if (!merchantId || unique.length === 0) {
     return { ok: true, orders: [] };
   }
 
-  const results: { sku: string; rank: number; winningPrice: number; merchantName?: string }[] = [];
+  const results: HepsiburadaBuyboxSkuResult[] = [];
 
-  for (let i = 0; i < unique.length; i += 20) {
-    const chunk = unique.slice(i, i + 20);
+  // Resmi Hepsiburada Buybox limiti: tek istekte maksimum 10 HB SKU (240 req/dk)
+  for (let i = 0; i < unique.length; i += 10) {
+    const chunk = unique.slice(i, i + 10);
     const query = encodeURIComponent(chunk.join(','));
     const res = await hepsiburadaFetch<any>(
       account,
@@ -1324,19 +1356,83 @@ export async function fetchHepsiburadaBuyboxOrders(params: {
       `/buybox-orders/merchantid/${encodeURIComponent(merchantId)}?skuList=${query}`,
       { timeoutMs: 10000 }
     );
-    if (!res.ok) continue;
+    if (!res.ok || !res.data) continue;
+
+    // Canlı doğrulanmış şema: { variants: [{ sku: "HBCV...", buyboxOrders: [{ rank, merchantName, price, dispatchTime, merchantRating, originalPrice }] }] }
+    if (Array.isArray(res.data?.variants)) {
+      for (const variant of res.data.variants) {
+        const sku = String(variant?.sku || '').trim();
+        const rawOffers: any[] = Array.isArray(variant?.buyboxOrders)
+          ? variant.buyboxOrders
+          : [];
+        if (!sku || rawOffers.length === 0) continue;
+
+        const offers: HepsiburadaBuyboxOffer[] = rawOffers
+          .map((o) => ({
+            rank: Number(o?.rank ?? 99),
+            merchantName: String(o?.merchantName || '').trim(),
+            price: Number(o?.price ?? 0),
+            originalPrice: Number(o?.originalPrice ?? o?.price ?? 0),
+            dispatchTime: o?.dispatchTime !== undefined ? Number(o.dispatchTime) : undefined,
+            merchantRating: o?.merchantRating !== undefined ? Number(o.merchantRating) : undefined
+          }))
+          .sort((a, b) => a.rank - b.rank);
+
+        const first = offers[0];
+        const second = offers[1] || null;
+        const third = offers[2] || null;
+
+        // Kendi mağazamızı bul (tek satıcıysa rank=1)
+        const myOffer =
+          offers.length === 1
+            ? first
+            : offers.find(
+                (o) =>
+                  storeNameLower &&
+                  o.merchantName &&
+                  o.merchantName.toLocaleLowerCase('tr-TR') === storeNameLower
+              );
+
+        results.push({
+          sku,
+          rank: myOffer ? myOffer.rank : first.rank,
+          winningPrice: first.price,
+          secondSellerPrice: second ? second.price : null,
+          thirdSellerPrice: third ? third.price : null,
+          hasMultipleSellers: offers.length > 1,
+          merchantName: first.merchantName || undefined,
+          competitorRating: first.merchantRating,
+          competitorDispatchDays: first.dispatchTime,
+          competitorHasDiscount: first.originalPrice > first.price + 0.01,
+          offers
+        });
+      }
+      continue;
+    }
+
+    // Eski fallback şema desteği
     const rawList: any[] = Array.isArray(res.data?.buyboxOrderList)
       ? res.data.buyboxOrderList
       : Array.isArray(res.data)
-      ? res.data
-      : [];
+        ? res.data
+        : [];
     for (const row of rawList) {
+      const price = Number(row.winningPrice ?? row.price ?? 0);
       results.push({
         sku: String(row.sku || row.hepsiburadaSku || ''),
         rank: Number(row.rank ?? 2),
-        winningPrice: Number(row.winningPrice ?? row.price ?? 0),
-        merchantName: row.winningMerchantName ? String(row.winningMerchantName) : undefined
+        winningPrice: price,
+        secondSellerPrice: null,
+        thirdSellerPrice: null,
+        hasMultipleSellers: Number(row.rank ?? 1) > 1,
+        merchantName: row.winningMerchantName ? String(row.winningMerchantName) : undefined,
+        competitorHasDiscount: false,
+        offers: []
       });
+    }
+
+    if (i + 10 < unique.length) {
+      await new Promise((r) => setTimeout(r, 260));
     }
   }
 

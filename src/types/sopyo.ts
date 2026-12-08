@@ -404,6 +404,23 @@ export interface PriceRobotItem {
   excludedStores: string[];
   isActive: boolean;
   lastCheckedAt: string;
+  // Faz 12 genişletilmiş alanları (geriye dönük opsiyonel)
+  strategyMode?: 'win_buybox' | 'match_buybox' | 'stay_above' | 'profit_guard_only' | 'category_band';
+  enableUpRepricing?: boolean;
+  respectBaremDeadzone?: boolean;
+  autoFloorFromCost?: boolean;
+  hasMultipleSellers?: boolean;
+  secondSellerPrice?: number | null;
+  thirdSellerPrice?: number | null;
+  competitorRating?: number | null;
+  competitorDispatchDays?: number | null;
+  campaignLocked?: boolean;
+  lockReason?: string;
+  consecutiveUndercutCount?: number;
+  cooldownUntil?: string | null;
+  lastPushedPayloadHash?: string | null;
+  lastPriceChangedAt?: string | null;
+  brandAuthorizedConfirmed?: boolean;
 }
 
 export interface OrderLineItem {

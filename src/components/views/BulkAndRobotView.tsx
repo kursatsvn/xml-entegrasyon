@@ -447,7 +447,7 @@ export default function BulkAndRobotView({
       async ({ setStage }) => {
         setLoading(true);
         try {
-          const res = await apiPost('/api/state', { action: 'run_price_robot' });
+          const res = await apiPost('/api/repricing/run', {});
           if (res.ok) {
             setStage('Güncel Buybox sıralamaları ve fiyatlar yükleniyor...');
             await onRefresh();

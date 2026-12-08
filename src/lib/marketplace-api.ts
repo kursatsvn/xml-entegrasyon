@@ -1367,3 +1367,83 @@ export async function learnTrendyolCommissionsFromSettlements(
 
   return { ok: true, byBarcode, scannedRows };
 }
+
+export interface TrendyolBuyboxResult {
+  barcode: string;
+  buyboxOrder: number;
+  buyboxPrice: number;
+  hasMultipleSeller: boolean;
+  secondBuyboxPrice: number | null;
+  thirdBuyboxPrice: number | null;
+}
+
+/**
+ * Trendyol Resmi Buybox Sıralama ve 1./2./3. Satıcı Fiyatı Sorgulama (Faz 12)
+ * Resmi uç nokta: POST /integration/product/sellers/{sellerId}/products/buybox-information
+ * Limit: tek istekte maksimum 10 barkod, 1.000 istek / dakika
+ */
+export async function fetchTrendyolBuyboxInformation(params: {
+  account: MarketplaceAccount;
+  barcodes: string[];
+}): Promise<{
+  ok: boolean;
+  items: TrendyolBuyboxResult[];
+}> {
+  const { account, barcodes } = params;
+  const sellerId = (account.supplierOrMerchantId || '').trim();
+  const unique = Array.from(new Set(barcodes.map((b) => b.trim()).filter(Boolean)));
+  if (
+    account.marketplace !== 'trendyol' ||
+    !sellerId ||
+    !account.apiKey ||
+    !account.apiSecret ||
+    unique.length === 0
+  ) {
+    return { ok: true, items: [] };
+  }
+
+  const headers = getTrendyolAuthHeaders(account);
+  const url = `https://apigw.trendyol.com/integration/product/sellers/${encodeURIComponent(sellerId)}/products/buybox-information`;
+  const items: TrendyolBuyboxResult[] = [];
+
+  for (let i = 0; i < unique.length; i += 10) {
+    const chunk = unique.slice(i, i + 10);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ barcodes: chunk }),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(12000)
+      });
+      if (!res.ok) continue;
+      const json = await res.json().catch(() => null);
+      const list: any[] = Array.isArray(json?.buyboxInfo) ? json.buyboxInfo : [];
+      for (const row of list) {
+        const bc = String(row?.barcode || '').trim();
+        if (!bc) continue;
+        items.push({
+          barcode: bc,
+          buyboxOrder: Number(row?.buyboxOrder ?? 1),
+          buyboxPrice: Number(row?.buyboxPrice ?? 0),
+          hasMultipleSeller: Boolean(row?.hasMultipleSeller),
+          secondBuyboxPrice:
+            row?.secondBuyboxPrice !== undefined && row?.secondBuyboxPrice !== null
+              ? Number(row.secondBuyboxPrice)
+              : null,
+          thirdBuyboxPrice:
+            row?.thirdBuyboxPrice !== undefined && row?.thirdBuyboxPrice !== null
+              ? Number(row.thirdBuyboxPrice)
+              : null
+        });
+      }
+    } catch {
+      // ignore chunk timeout
+    }
+    if (i + 10 < unique.length) {
+      await new Promise((r) => setTimeout(r, 110));
+    }
+  }
+
+  return { ok: true, items };
+}

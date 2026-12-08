@@ -1,0 +1,64 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { listTenantsAndUsersAsync } from '@/lib/store';
+import { resolveAuthenticatedContext } from '@/lib/auth-server';
+import { constantTimeStringEqual } from '@/lib/session';
+import { runTenantRepricing } from '@/lib/repricing-runner';
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 180;
+
+function isAuthorizedCron(req: NextRequest): boolean {
+  const expected = process.env.CRON_SECRET || '';
+  const auth = req.headers.get('authorization') || '';
+  const provided = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  return Boolean(expected && provided && constantTimeStringEqual(provided, expected));
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const directory = await listTenantsAndUsersAsync();
+
+    // 1. Cron / pg_cron kiracı fan-out çağrısı
+    if (isAuthorizedCron(req)) {
+      const requestedTenantId = (req.nextUrl.searchParams.get('tenantId') || '').trim();
+      const nowMs = Date.now();
+      const targetTenants = directory.tenants.filter((t) => {
+        if (requestedTenantId && t.id !== requestedTenantId) return false;
+        if (!t.isActive) return false;
+        if (t.licenseExpiresAt) {
+          const exp = new Date(t.licenseExpiresAt).getTime();
+          if (Number.isFinite(exp) && exp <= nowMs) return false;
+        }
+        return true;
+      });
+
+      const results = [];
+      for (const t of targetTenants) {
+        results.push(await runTenantRepricing(t.id));
+      }
+      return NextResponse.json({
+        ok: true,
+        processedTenants: targetTenants.length,
+        results
+      });
+    }
+
+    // 2. Oturum açmış kullanıcı manuel tetiklemesi
+    const auth = await resolveAuthenticatedContext(directory);
+    if (!auth) {
+      return NextResponse.json(
+        { ok: false, message: 'Oturum gerekli. Lütfen giriş yapın.' },
+        { status: 401 }
+      );
+    }
+
+    const result = await runTenantRepricing(auth.tenantId);
+    return NextResponse.json(result);
+  } catch (err: any) {
+    console.error('[api/repricing/run error]', err);
+    return NextResponse.json(
+      { ok: false, message: err?.message || 'Rekabet robotu çalıştırılırken hata oluştu.' },
+      { status: 500 }
+    );
+  }
+}
